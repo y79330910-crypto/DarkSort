@@ -127,7 +127,10 @@ def test_diagnostic_dialog_exports_preview_and_recovers_after_failure(
     assert dialog.export_button.isEnabled() and dialog.preview.toPlainText() == expected
 
 
-def test_headless_report_can_run_when_qt_import_fails_and_preserves_existing_output(tmp_path):
+def test_headless_report_can_run_when_qt_import_fails_and_preserves_existing_output(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252:strict")
     guard = '''
 import sys
 class BlockQt:
@@ -146,11 +149,13 @@ raise SystemExit(main())
         [*args, "--diagnostic-report", str(output)], capture_output=True, timeout=20,
     )
     assert export.returncode == 0, export.stderr
+    assert b"Exported the redacted DarkSort diagnostic report." in export.stdout
     report = output.read_text(encoding="utf-8")
     assert "APP_IMPORT_FAILED" in report and "test startup without Qt" in report
     assert "本次未提供当前方案证据" in report
     retry = subprocess.run(
         [*args, "--diagnostic-report", str(output)], capture_output=True, timeout=20,
     )
-    assert retry.returncode != 0
+    assert retry.returncode == 1
+    assert b"The report already exists." in retry.stderr
     assert output.read_text(encoding="utf-8") == report

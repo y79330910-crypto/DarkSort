@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import TextIO
 
 from darksort.operations import OperationLog
 from darksort.storage import default_data_dir
@@ -52,13 +53,24 @@ def export_report(arguments: list[str]) -> int:
         report = render_diagnostics(collect_diagnostics(logs))
         write_diagnostics(args.diagnostic_report, report)
     except FileExistsError:
-        if sys.stderr:
-            print("报告文件已存在，请选择新文件名。", file=sys.stderr)
+        report_status(sys.stderr, "报告文件已存在，请选择新文件名。",
+                      "The report already exists. Choose a new file name.")
         return 1
     except Exception:
-        if sys.stderr:
-            print("无法导出报告，请检查数据目录和输出位置。", file=sys.stderr)
+        report_status(sys.stderr, "无法导出报告，请检查数据目录和输出位置。",
+                      "Could not export the report. Check the data directory and output path.")
         return 1
-    if sys.stdout:
-        print("已导出 DarkSort 脱敏诊断报告。")
+    report_status(sys.stdout, "已导出 DarkSort 脱敏诊断报告。",
+                  "Exported the redacted DarkSort diagnostic report.")
     return 0
+
+
+def report_status(stream: TextIO | None, message: str, english: str) -> None:
+    if stream is None:
+        return
+    if stream.encoding:
+        try:
+            message.encode(stream.encoding)
+        except UnicodeEncodeError:
+            message = english
+    print(message, file=stream)
