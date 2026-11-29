@@ -216,3 +216,11 @@ uv run python scripts/verify_installation.py
 工作流从仓库 Actions Secret `DARKSORT_UPDATE_SIGNING_KEY` 读取 Base64 编码的 WinSparkle 私钥文件。`packaging/update-public-key.txt` 中的公钥随包分发，签名不匹配会终止发布。保留签名密钥的加密备份，已安装版本依赖同一个公钥验证后续更新。
 
 设计和存档格式参考。[架构说明](docs/architecture.md) · [RimManager](https://github.com/SalehBusbait/RimManager) · [DD1 存档编辑器](https://github.com/BzhChara/darkest_dungeon_save_editor) · [DSON 格式说明](https://github.com/robojumper/DarkestDungeonSaveEditor/blob/master/docs/dson.md)
+
+## 开源协议
+
+本项目采用 GNU General Public License v3.0（GPL-3.0）开源协议。
+
+允许自由使用、学习、修改及再分发。分发衍生作品时，须遵守 GPL-3.0 协议，并提供相应源代码、保留原有版权声明。
+
+详情请参阅 [LICENSE](LICENSE) 文件。
