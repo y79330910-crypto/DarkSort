@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import codecs
 import json
 import re
 from dataclasses import dataclass, replace
-from pathlib import Path
 
 from darksort.ai_client import MAX_REQUEST_BYTES, AIError
 from darksort.classification import Category, Classification
+from darksort.log_files import MAX_LOG_FILE_BYTES
+from darksort.log_files import load_log as load_log
 from darksort.models import Profile, ResolvedEntry
+from darksort.redaction import redact as redact
 from darksort.rule_targets import distinct_targets, dynamic_target, target_positions
 from darksort.sorting import OrderPreview, preview_order
 
@@ -50,32 +51,8 @@ MOD_TEXT_PROMPT = """为 DarkSort 整理一个《暗黑地牢 1》Mod 的显示�
 只返回 JSON 对象，格式为 {"alias":"短别名","translation":"简体中文简介"}。"""
 MAX_ALIAS = 80
 MAX_MOD_TRANSLATION = 12_000
-MAX_LOG_FILE_BYTES = 196_608
 MAX_LOG_BYTES = 64_000
 MAX_LOG_LINES = 420
-
-USER_DIR = re.compile(r"(?i)\b[A-Z]:[\\/]+Users[\\/]+[^\\/\r\n\"']+|/(?:home|Users)/[^/\s\"']+")
-BEARER = re.compile(r"(?i)\bBearer[ \t]+[^\s,;\"'<>]+")
-PRIVATE_HEADER = re.compile(r'''(?im)(\b(?:set-cookie|cookie|authorization|x-api-key)["']?[ \t]*:[ \t]*)[^\r\n]+''')
-SECRET_ASSIGNMENT = re.compile(
-    r"""(?ix)
-    (\b(?:api[-_ ]?(?:key|token)|apikey|access[-_ ]?token|refresh[-_ ]?token|
-       client[-_ ]?secret|authorization|password|passwd|cookie|set-cookie|token)\b["']?[ \t]*[:=][ \t]*)
-    (?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n;,]+)
-    """
-)
-KNOWN_SECRET = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){2})")
-
-
-def redact(text: str, secret: str = "") -> str:
-    if secret:
-        text = text.replace(secret, "<已隐藏>")
-    text = PRIVATE_HEADER.sub(r"\1<已隐藏>", text)
-    text = BEARER.sub("Bearer <已隐藏>", text)
-    text = SECRET_ASSIGNMENT.sub(r"\1<已隐藏>", text)
-    text = KNOWN_SECRET.sub("<已隐藏>", text)
-    return USER_DIR.sub("<用户目录>", text).replace("\x00", "")
-
 
 def short_field(value: str, secret: str, limit: int = 120) -> str:
     return " ".join(redact(value, secret).split())[:limit]
@@ -218,30 +195,6 @@ class LogExcerpt:
     text: str
     line_count: int
     clipped: bool
-
-
-def load_log(path: Path) -> tuple[str, bool]:
-    with path.open("rb") as stream:
-        size = stream.seek(0, 2)
-        stream.seek(0)
-        header = stream.read(3)
-        start = max(0, size - MAX_LOG_FILE_BYTES)
-        if header.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-            encoding = "utf-16-le" if header.startswith(codecs.BOM_UTF16_LE) else "utf-16-be"
-            stream.seek(start - start % 2)
-            text = stream.read(MAX_LOG_FILE_BYTES + 1).decode(encoding, errors="replace").lstrip("\ufeff")
-            if start and "\n" in text:
-                text = text.partition("\n")[2]
-        else:
-            stream.seek(start)
-            raw = stream.read(MAX_LOG_FILE_BYTES)
-            if start and b"\n" in raw:
-                raw = raw.partition(b"\n")[2]
-            try:
-                text = raw.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = raw.decode("gb18030", errors="replace")
-    return text, bool(start)
 
 
 def log_excerpt(text: str, *, secret="") -> LogExcerpt:

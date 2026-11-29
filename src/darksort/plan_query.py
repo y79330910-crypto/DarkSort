@@ -209,7 +209,7 @@ def skin_coverage(entries, classifications, hero_filter=()):
 
 def lookup_plan(
     question: str, rows: list[ResolvedEntry], classifications: dict[str, Classification],
-    *, previous: PlanLookup | None = None, selected: str = "",
+    *, previous: PlanLookup | None = None, selected: str = "", metadata_only: bool = False,
 ) -> PlanLookup | None:
     query = search_text(question)
     entries = list(enumerate(rows, 1))
@@ -226,6 +226,8 @@ def lookup_plan(
     if missing:
         return skin_coverage(entries, classifications, hero_filter)
     files = FILES.search(query)
+    if files and metadata_only:
+        return PlanLookup("此查询可提供当前方案的 Mod 元数据。")
     if files and not target and not topics:
         if previous and len(previous.matches) > 1:
             return PlanLookup("刚才列出了多个 Mod。可以说「第二个的文件」或输入当前列表里的 #序号。")
@@ -260,7 +262,7 @@ def lookup_plan(
             lines.append("当前扫描未查到这个 Mod 的怪物定义。")
         if "dungeon" in row.mod.resource_kinds:
             lines.append("查到地区相关定义。")
-        if row.mod.description.strip():
+        if not metadata_only and row.mod.description.strip():
             lines.append("作者简介  " + row.mod.description.strip()[:420])
         return PlanLookup("\n".join(lines), (target,), focus=target)
     if previous and previous.topics and FOLLOW_UP.search(query):

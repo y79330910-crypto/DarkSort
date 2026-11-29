@@ -1,0 +1,97 @@
+name: Release Windows
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'y79330910-crypto/DarkSort' && github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Check the release tag and run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          uv sync --locked --extra dev --python 3.12
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = & .\.venv\Scripts\python.exe -c 'from darksort import __version__; print(__version__)'
+          if ($LASTEXITCODE -ne 0 -or $env:GITHUB_REF_NAME -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'The tag must match a stable DarkSort version.'
+          }
+          & .\.venv\Scripts\ruff.exe check src tests scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\.venv\Scripts\python.exe -m pytest -q
+      - name: Build the installer and portable package
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          $compiler = Join-Path $env:RUNNER_TEMP 'DarkSort-InnoSetup'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Inno Setup did not match the pinned SHA-256.'
+          }
+          $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/PORTABLE=1',('/DIR="' + $compiler + '"') -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw 'Unable to install the Inno Setup compiler.' }
+          & .\scripts\build.ps1 -Installer -InnoCompiler (Join-Path $compiler 'ISCC.exe')
+      - name: Sign, upload and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DARKSORT_SIGNING_KEY: ${{ secrets.DARKSORT_UPDATE_SIGNING_KEY }}
+          PYTHONUTF8: '1'
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          if (-not $env:DARKSORT_SIGNING_KEY) { throw 'DARKSORT_UPDATE_SIGNING_KEY is required.' }
+          $stored = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,body
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --verify-tag --generate-notes --title "DarkSort $tag"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $stored = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,body
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $draft = $stored | ConvertFrom-Json
+          if (-not $draft.isDraft) { throw 'The requested tag already has a published release.' }
+          $notes = Join-Path $env:RUNNER_TEMP 'darksort-release-notes.md'
+          [IO.File]::WriteAllText($notes, [string]$draft.body, [Text.UTF8Encoding]::new($false))
+          $key = [IO.Path]::GetTempFileName()
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:DARKSORT_SIGNING_KEY))
+            Remove-Item Env:DARKSORT_SIGNING_KEY
+            & .\.venv\Scripts\python.exe scripts/release_update.py appcast $version --key $key --notes $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            [IO.File]::Delete($key)
+          }
+          $files = @("dist/DarkSort-$version-Setup.exe", "dist/DarkSort-$version-windows-x64.zip", 'dist/darksort-appcast.xml')
+          gh release upload $tag @files --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $records = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $release = @($records | ConvertFrom-Json | Where-Object tag_name -CEQ $tag)
+          if ($release.Count -ne 1 -or -not $release[0].draft) { throw 'Unable to verify the draft release.' }
+          foreach ($file in $files) {
+            $local = Get-Item -LiteralPath $file
+            $digest = 'sha256:' + (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+            $matched = @($release[0].assets | Where-Object name -CEQ $local.Name)
+            if ($matched.Count -ne 1 -or $matched[0].state -ne 'uploaded' -or $matched[0].size -ne $local.Length -or $matched[0].digest -cne $digest) {
+              throw "Upload verification failed for $($local.Name)."
+            }
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -128,6 +128,32 @@ def test_campaign_dialog_starts_the_previewed_game(qtbot, tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows command-line parsing")
+def test_direct_launch_uses_the_same_steam_options_with_an_older_binary(qtbot, tmp_path, monkeypatch):
+    game = tmp_path / "Game"
+    executable = install_game(game, steam=True)
+    executable.write_bytes(b"MZ older game executable")
+    assert campaigns.discover_launch_targets([game]) == []
+    [target] = campaigns.discover_launch_targets([game], require_profile=False)
+    process = SimpleNamespace(pid=20)
+    checks, calls = [], []
+    monkeypatch.setattr(campaigns, "require_game_stopped", lambda **kw: checks.append(kw))
+    monkeypatch.setattr(campaigns.subprocess, "Popen", lambda args, **kw: calls.append((args, kw)) or process)
+    monkeypatch.setattr(
+        campaign_dialog, "read_steam_launch_options",
+        lambda *_: '-enabledebuginput -label "测试 启动项"',
+    )
+    dialog = campaign_dialog.CampaignDialog(tmp_path, [target], "测试配置", [], [], direct=True)
+    qtbot.addWidget(dialog)
+    assert dialog.option_mode.currentData() == "steam"
+    assert '"测试 启动项"' in dialog.option_preview.text()
+    dialog.launch_button.click()
+    assert dialog.process is process and dialog.result() == QDialog.DialogCode.Accepted
+    assert checks == [{"require_steam": True}]
+    assert calls == [([str(executable), "-enabledebuginput", "-label", "测试 启动项"], {"cwd": game})]
+    assert not (game / ".darksort-launches").exists() and not (tmp_path / "launch-loadouts").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows command-line parsing")
 def test_extra_options_preserve_quoted_values_and_current_profile_wins(tmp_path, monkeypatch):
     game = tmp_path / "游戏"
     executable = install_game(game)
@@ -221,7 +247,7 @@ def test_launch_window_previews_steam_and_remembers_drafts_for_each_install(qtbo
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows command-line parsing")
-def test_manual_launch_options_save_through_main_window_and_reload(qtbot, tmp_path, monkeypatch):
+def test_manual_launch_options_are_shared_between_toolbar_modes(qtbot, tmp_path, monkeypatch):
     game = tmp_path / "LocalGame"
     install_game(game)
     data_dir = tmp_path / "DarkSort"
@@ -232,6 +258,10 @@ def test_manual_launch_options_save_through_main_window_and_reload(qtbot, tmp_pa
     monkeypatch.setattr(
         campaign_dialog, "launch_campaign",
         lambda *args, **kw: starts.append(kw) or SimpleNamespace(pid=12, poll=lambda: None),
+    )
+    monkeypatch.setattr(
+        campaign_dialog, "launch_game",
+        lambda *args, **kw: starts.append(kw) or SimpleNamespace(pid=13, poll=lambda: None),
     )
 
     def first_launch(dialog):
@@ -245,10 +275,30 @@ def test_manual_launch_options_save_through_main_window_and_reload(qtbot, tmp_pa
     saved = Settings.load(data_dir)
     assert saved.campaign_launch_options[path_key(game)] == {"mode": "manual", "manual": "-enabledebuginput"}
 
-    def reopen(dialog):
+    assert window.game_launch_button.text() == "带方案开新档…"
+    window.game_launch_actions["direct"].trigger()
+    assert window.game_launch_button.text() == "直接启动游戏…"
+    assert Settings.load(data_dir).game_launch_mode == "direct"
+
+    def direct_launch(dialog):
+        assert dialog.direct
         assert dialog.option_text.text() == "-enabledebuginput"
+        dialog.option_text.setText("-skipfeflowintro")
+        dialog.launch_button.click()
+        return dialog.result()
+
+    monkeypatch.setattr(campaign_dialog.CampaignDialog, "exec", direct_launch)
+    window.game_launch_button.click()
+    assert starts[1] == {"launch_options": "-skipfeflowintro"}
+    assert Settings.load(data_dir).campaign_launch_options[path_key(game)]["manual"] == "-skipfeflowintro"
+
+    def reopen(dialog):
+        assert not dialog.direct
+        assert dialog.option_text.text() == "-skipfeflowintro"
         return QDialog.DialogCode.Rejected
 
     monkeypatch.setattr(campaign_dialog.CampaignDialog, "exec", reopen)
     window.open_new_campaign()
-    assert len(starts) == 1
+    assert len(starts) == 2
+    window.game_launch_actions["campaign"].trigger()
+    assert window.game_launch_button.text() == "带方案开新档…"

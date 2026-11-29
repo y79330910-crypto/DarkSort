@@ -37,19 +37,25 @@ OPERATION_ERRORS = (OSError, ValueError, TypeError, RuntimeError, subprocess.Sub
 
 
 class ResourceJob(QThread):
-    def __init__(self, operation, parent):
+    def __init__(self, operation, parent, operations, name):
         super().__init__(parent)
         self.operation = operation
+        self.operations = operations
+        self.name = name
         self.result = self.failure = None
 
     def run(self):
+        entry = self.operations.start(self.name, "worker")
         try:
             self.result = self.operation()
         except Exception as exc:
             self.failure = exc
+            self.operations.record(entry, "failed", code="RESOURCE_JOB_FAILED", error=exc)
+        else:
+            self.operations.record(entry, "succeeded")
 
 
-def run_operation(parent, message, operation, *, title="游戏文件替换"):
+def run_operation(parent, message, operation, *, operations, name, title="游戏文件替换"):
     progress = QDialog(parent)
     progress.setWindowTitle(title)
     progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
@@ -59,7 +65,7 @@ def run_operation(parent, message, operation, *, title="游戏文件替换"):
     bar = QProgressBar()
     bar.setRange(0, 0)
     layout.addWidget(bar)
-    work = ResourceJob(operation, progress)
+    work = ResourceJob(operation, progress, operations, name)
     work.finished.connect(progress.accept)
     work.start()
     progress.exec()
@@ -338,7 +344,10 @@ class FilePackDialog(QDialog):
             root = Path(previous.game) if previous else self.choose_game()
             if root is None:
                 return
-            source = run_operation(self, "正在读取资源文件…", lambda: inspect_import(paths))
+            source = run_operation(
+                self, "正在读取资源文件…", lambda: inspect_import(paths),
+                operations=self.owner.operations, name="resources.inspect",
+            )
             if origin and not previous:
                 updated, references = self.owner.plan_for_file_import(origin)
             else:
@@ -353,9 +362,13 @@ class FilePackDialog(QDialog):
             dialog.deleteLater()
             if not accepted:
                 return
-            pack = run_operation(self, "正在保存资源包副本…", lambda: self.store.import_pack(
-                title, root, source, selected, directory, origin=origin, previous=previous,
-            ))
+            pack = run_operation(
+                self, "正在保存资源包副本…",
+                lambda: self.store.import_pack(
+                    title, root, source, selected, directory, origin=origin, previous=previous,
+                ),
+                operations=self.owner.operations, name="resources.import",
+            )
             self.owner.refresh_file_packs(updated)
             self.versions.pop(pack.id, None)
             self.reload(pack.id)
@@ -375,7 +388,10 @@ class FilePackDialog(QDialog):
             return versions
 
         if any(pack.origin for pack in self.packs):
-            self.versions = run_operation(self, "正在检查来源更新…", inspect)
+            self.versions = run_operation(
+                self, "正在检查来源更新…", inspect,
+                operations=self.owner.operations, name="resources.check_updates",
+            )
             self.reload()
 
     def update_pack(self):
@@ -398,7 +414,10 @@ class FilePackDialog(QDialog):
                 for row in self.owner.resolved
             ):
                 raise ValueError("此 Mod 仍在当前计划中。请先移出，再使用游戏文件替换。")
-            originals = run_operation(self, "正在核对游戏文件…", lambda: self.store.preview(pack))
+            originals = run_operation(
+                self, "正在核对游戏文件…", lambda: self.store.preview(pack),
+                operations=self.owner.operations, name="resources.preview",
+            )
             details = "\n".join(
                 f"{'替换' if original else '新增'}  {asset.relative}"
                 for asset, original in zip(pack.files, originals, strict=True)
@@ -408,7 +427,10 @@ class FilePackDialog(QDialog):
                 f"「{pack.name}」将应用到此游戏安装的所有档位。\n{pack.game}\n\n{details}",
                 "备份并启用",
             ):
-                run_operation(self, "正在备份并安装…", lambda: self.store.enable(pack, originals))
+                run_operation(
+                    self, "正在备份并安装…", lambda: self.store.enable(pack, originals),
+                    operations=self.owner.operations, name="resources.enable",
+                )
         except OPERATION_ERRORS as exc:
             QMessageBox.critical(self, "启用失败", str(exc))
         self.reload(pack.id)
@@ -417,7 +439,10 @@ class FilePackDialog(QDialog):
         pack = self.selected()
         if pack:
             try:
-                run_operation(self, "正在还原游戏文件…", lambda: self.store.disable(pack))
+                run_operation(
+                    self, "正在还原游戏文件…", lambda: self.store.disable(pack),
+                    operations=self.owner.operations, name="resources.disable",
+                )
             except OPERATION_ERRORS as exc:
                 QMessageBox.critical(self, "还原失败", str(exc))
             self.reload(pack.id)
@@ -435,7 +460,10 @@ class FilePackDialog(QDialog):
                     self.store.disable(pack)
                 self.store.remove(pack)
 
-            run_operation(self, "正在还原并移除导入副本…", remove)
+            run_operation(
+                self, "正在还原并移除导入副本…", remove,
+                operations=self.owner.operations, name="resources.remove",
+            )
             self.owner.refresh_file_packs()
             self.versions.pop(pack.id, None)
         except OPERATION_ERRORS as exc:

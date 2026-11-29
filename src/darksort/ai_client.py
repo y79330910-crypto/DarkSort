@@ -9,6 +9,7 @@ import logging
 import socket
 import ssl
 import sys
+from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from http.client import HTTPException
@@ -33,6 +34,19 @@ class AIError(ValueError):
         super().__init__(message)
         self.retry_after = retry_after
         self.truncated = truncated
+
+
+class ToolCallingUnsupported(AIError):
+    pass
+
+
+class AIRequestCancelled(AIError):
+    pass
+
+
+def check_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled and cancelled():
+        raise AIRequestCancelled("已停止等待。")
 
 
 def is_loopback(host: str) -> bool:
@@ -181,19 +195,30 @@ def request_chat(
     provider: AIProvider, prompt: str, messages: tuple[tuple[str, str], ...], *,
     timeout: float | None = None, purpose: RequestPurpose = "chat",
 ) -> str:
+    choice = request_choice(
+        provider, [{"role": "system", "content": prompt},
+                   *({"role": role, "content": text} for role, text in messages)],
+        timeout=timeout, purpose=purpose,
+    )
+    return reply_text(choice, purpose)
+
+
+def request_choice(
+    provider: AIProvider, messages: list[dict], *,
+    timeout: float | None = None, purpose: RequestPurpose = "chat",
+    tools: tuple[dict, ...] = (), tool_choice: Literal["auto", "none"] = "auto",
+    cancelled: Callable[[], bool] | None = None,
+) -> dict:
     timeout = REQUEST_TIMEOUTS[purpose] if timeout is None else timeout
-    options = {
-        "model": provider.model,
-        "messages": [
-            {"role": "system", "content": prompt},
-            *({"role": role, "content": text} for role, text in messages),
-        ],
-    }
+    options = {"model": provider.model, "messages": messages}
+    if tools:
+        options.update(tools=tools, tool_choice=tool_choice)
     if provider.is_deepseek:
         if not provider.api_key:
             raise AIError("本次运行未加载 DeepSeek 的 API Key，请在「接入设置」重新填写。")
-        if purpose in ("probe", "sort"):
+        if tools or purpose in ("probe", "sort"):
             options["thinking"] = {"type": "disabled"}
+        if purpose in ("probe", "sort"):
             options["max_tokens"] = 32 if purpose == "probe" else 8192
         if purpose == "sort":
             options["response_format"] = {"type": "json_object"}
@@ -207,12 +232,19 @@ def request_chat(
     handlers = [NoRedirect()]
     if is_loopback(urlsplit(provider.endpoint).hostname):
         handlers.append(ProxyHandler({}))
+    check_cancelled(cancelled)
     try:
         with build_opener(*handlers).open(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
-        exc.close()
+        try:
+            rejected_tools = bool(tools) and tools_unsupported(exc)
+        finally:
+            exc.close()
+        check_cancelled(cancelled)
         logger.warning("AI %s HTTP status %d", purpose, exc.code)
+        if rejected_tools:
+            raise ToolCallingUnsupported("当前接口拒绝原生工具调用。") from None
         if 300 <= exc.code < 400:
             raise AIError("接口返回跳转，请填写实际的 API 地址。") from None
         help_text = {
@@ -238,18 +270,41 @@ def request_chat(
                     retry = delay
         raise AIError(f"AI 服务返回 HTTP {exc.code}。{help_text}", retry_after=retry) from None
     except (OSError, HTTPException, ValueError) as exc:
+        check_cancelled(cancelled)
         reason = exc.reason if isinstance(exc, URLError) else exc
         logger.warning("AI %s transport failure (%s)", purpose, type(reason).__name__)
         raise AIError(transport_message(reason, timeout)) from None
+    check_cancelled(cancelled)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise AIError("AI 返回内容过长。")
     try:
         choice = json.loads(raw)["choices"][0]
-        content = choice["message"]["content"]
+        if not isinstance(choice, dict) or not isinstance(choice["message"], dict):
+            raise ValueError
     except (IndexError, KeyError, TypeError, ValueError, RecursionError):
         raise AIError("服务返回的响应不符合 Chat Completions 文本格式。") from None
     if choice.get("finish_reason") == "length":
         raise AIError("模型的回答被截断。请换用支持更长输出的模型或缩短输入。", truncated=True)
+    return choice
+
+
+def tools_unsupported(error: HTTPError) -> bool:
+    if error.code not in (400, 422):
+        return False
+    try:
+        message = error.read(8192).decode("utf-8", errors="replace").casefold()
+    except (OSError, HTTPException, ValueError):
+        return False
+    mentions_tools = any(word in message for word in ("tool", "function call", "工具"))
+    rejects_tools = any(word in message for word in (
+        "not support", "doesn't support", "unsupported", "not allowed", "unknown field",
+        "unrecognized", "unexpected field", "extra_forbidden", "extra inputs", "不支持",
+    ))
+    return mentions_tools and rejects_tools
+
+
+def reply_text(choice: dict, purpose: RequestPurpose) -> str:
+    content = choice["message"].get("content")
     if not isinstance(content, str) or not content.strip():
         if purpose == "sort":
             raise AIError("模型返回了空的排序结果，可以重试或使用本地智能排序。")

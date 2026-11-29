@@ -37,14 +37,17 @@ def split_windows_arguments(text: str) -> tuple[str, ...]:
         release(ctypes.cast(arguments, wintypes.HLOCAL))
 
 
-def parse_launch_options(text: str) -> LaunchArguments:
+def parse_launch_options(text: str, *, replace_profile: bool = True) -> LaunchArguments:
     if "\0" in text:
         raise ValueError("启动项包含无效字符。")
     if "%command%" in text.casefold():
         raise ValueError("含 %command% 的命令由 Steam 解释，请在手动输入里填写游戏本身的启动参数。")
     if not text.strip():
         return LaunchArguments()
-    arguments = iter(split_windows_arguments(text.strip()))
+    values = split_windows_arguments(text.strip())
+    if not replace_profile:
+        return LaunchArguments(values)
+    arguments = iter(values)
     output = []
     replaced = False
     token = next(arguments, None)

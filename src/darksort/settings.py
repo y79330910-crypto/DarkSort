@@ -41,6 +41,7 @@ class Settings:
     mod_menu_mode: str = "full"
     mod_menu_items: dict[str, list[str]] = field(default_factory=dict)
     campaign_launch_options: dict[str, dict[str, str]] = field(default_factory=dict)
+    game_launch_mode: str = "campaign"
 
     @classmethod
     def load(cls, data_dir: Path) -> Settings:
@@ -87,6 +88,8 @@ class Settings:
             if isinstance(value, dict) and value.get("mode") in ("steam", "manual")
             and isinstance(value.get("manual"), str)
         } if isinstance(campaign_options, dict) else {}
+        if data.get("game_launch_mode") not in ("campaign", "direct"):
+            data.pop("game_launch_mode", None)
         ignored = data.get("ignored_problems", {})
         if not isinstance(ignored, dict) or any(
             not isinstance(keys, list) or any(

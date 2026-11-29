@@ -233,7 +233,8 @@ QToolButton#searchChip:focus, QPushButton#globalSearch:focus { border-color: $ac
 QToolButton#searchStep { padding: 1px; }
 QToolButton#searchChip { color: $accent; background: $accent_tint; font-size: 11px; }
 QToolButton::menu-indicator { subcontrol-position: right center; }
-QToolButton#sortOptions::menu-indicator, QToolButton#searchOptions::menu-indicator { image: none; width: 0; }
+QToolButton#sortOptions::menu-indicator, QToolButton#searchOptions::menu-indicator,
+QToolButton#launchOptions::menu-indicator { image: none; width: 0; }
 QToolButton#groupControl { padding: 1px; min-height: 18px; background: transparent; border-color: transparent; }
 QToolButton#groupControl:hover, QToolButton#groupControl:focus { background: $raised; border-color: $strong; }
 QToolButton#groupControl:checked { background: $accent_tint; border-color: $accent; }

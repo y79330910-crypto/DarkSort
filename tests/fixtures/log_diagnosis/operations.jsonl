@@ -1,0 +1,2 @@
+{"version":1,"app_version":"0.19.0","time":"2026-01-01T10:10:00.000+00:00","op_id":"0123456789abcdef","trace_id":"0abc0abc0abc0abc","parent_id":"0abc0abc0abc0abc","name":"app.startup","source":"startup","status":"failed","code":"APP_STARTUP_FAILED","error_type":"RuntimeError","message":"password=fake-fixture-password","frames":["app.py:72 main"]}
+{"version":1,"app_version":"0.19.0","time":"2026-01-01T10:10:01.000+00:00","op_id":"bad-tail"

@@ -1548,6 +1548,101 @@ def test_group_member_menu_and_drag_inside_group_and_into_plan(qtbot, tmp_path, 
     assert landed == [True, True] and window.resolved[0].mod == mods[1]
 
 
+def test_group_batch_drop_previews_final_positions_and_keeps_shared_members(qtbot, tmp_path, mods, monkeypatch):
+    first, linked, companion = mods
+    extra_a, extra_b, prerequisite = [
+        replace(linked, name=name, path=str(tmp_path / workshop_id), workshop_id=workshop_id)
+        for name, workshop_id in (("首组新增", "1004"), ("次组新增", "1005"), ("新增前置", "1006"))
+    ]
+    window = make_window(qtbot, tmp_path, [*mods, extra_a, extra_b, prerequisite])
+    window.add_keys([first.key, linked.key, companion.key])
+    entries = window.profile.entries.copy()
+    lock = ProfileLock("现有联锁", (entries[1].id, entries[2].id))
+    groups = [
+        ModGroup("甲分组", "#75b9ea", (entries[1], ProfileEntry.from_mod(extra_a))),
+        ModGroup("乙分组", "#bd99e8", (entries[1], ProfileEntry.from_mod(extra_b))),
+    ]
+    rules = [OrderRule(extra_b.reference, prerequisite.reference, "requires")]
+    window.edit_profile("建立测试分组", replace(window.profile, locks=[lock], mod_groups=groups, rules=rules))
+    undo_index = window.undo_stack.index()
+    window.show_utility_page(window.utility.groups_page)
+    tree = window.utility.group_shelf.tree
+    plan = window.profile_list
+    prompts = []
+    allow = False
+
+    def confirm(_owner, title, message, button):
+        assert title == "确认 Mod 位置变化" and button == "确认拖入"
+        assert window.profile.entries == entries
+        prompts.append(message)
+        return allow
+
+    class Drag:
+        def __init__(self, source):
+            self.source = source
+
+        def setMimeData(self, mime):
+            self.mime = mime
+
+        def setPixmap(self, _pixmap):
+            pass
+
+        def exec(self, _actions, _default):
+            top = plan.visualItemRect(plan.item(0)).top()
+            accepted = []
+            plan.dropEvent(SimpleNamespace(
+                source=lambda: self.source, mimeData=lambda: self.mime, position=lambda: QPointF(5, top + 1),
+                acceptProposedAction=lambda: accepted.append(True), ignore=lambda: accepted.append(False),
+            ))
+            assert accepted == [True]
+
+    monkeypatch.setattr("darksort.ui.main_window.confirmation_dialog", confirm)
+    monkeypatch.setattr("darksort.ui.mod_list.QDrag", Drag)
+
+    def drag():
+        tree.clearSelection()
+        roots = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+        for root in roots:
+            root.setExpanded(True)
+        tree.setCurrentItem(roots[0].child(0))
+        for root in roots:
+            for index in range(root.childCount()):
+                root.child(index).setSelected(True)
+        assert len(tree.selectedItems()) == 4
+        tree.startDrag(Qt.DropAction.MoveAction)
+
+    drag()
+    qtbot.waitUntil(lambda: len(prompts) == 1)
+    assert f"#02 → #01  {linked.name}" in prompts[0]
+    assert f"#03 → #02  {companion.name}" in prompts[0]
+    assert prompts[0].count(linked.name) == 1
+    assert window.profile.entries == entries and window.undo_stack.index() == undo_index
+    allow = True
+    drag()
+    qtbot.waitUntil(lambda: window.undo_stack.index() == undo_index + 1)
+    assert [row.mod.key for row in window.resolved] == [
+        mod.key for mod in (linked, companion, extra_a, extra_b, first, prerequisite)
+    ]
+    assert window.profile.entries[:2] == entries[1:] and window.profile.locks == [lock]
+    assert window.profile.mod_groups == groups
+    window.undo_stack.undo()
+    assert window.profile.entries == entries
+
+
+def test_group_batch_drop_restores_the_entire_inactive_lock(qtbot, tmp_path, mods, monkeypatch):
+    window = make_window(qtbot, tmp_path, mods)
+    window.add_keys([mods[0].key])
+    active = window.profile.entries[0]
+    lock_members = tuple(ProfileEntry.from_mod(mod) for mod in mods[1:])
+    locked = ModGroup("预存联锁", "#75b9ea", lock_members, locked=True)
+    another = ModGroup("另一组", "#bd99e8", (active,))
+    window.edit_profile("建立分组", replace(window.profile, mod_groups=[locked, another]))
+    monkeypatch.setattr("darksort.ui.main_window.confirmation_dialog", lambda *_: True)
+    window.drop_group_members("profile", [[locked.id, lock_members[1].id], [another.id, active.id]], 0)
+    assert window.profile.entries == [*lock_members, active]
+    assert window.profile.locks == [ProfileLock(locked.title, tuple(entry.id for entry in lock_members))]
+
+
 def test_four_workbench_panes_can_collapse_and_restore_widths(qtbot, tmp_path, mods):
     window = make_window(qtbot, tmp_path, mods)
     split = window.panes

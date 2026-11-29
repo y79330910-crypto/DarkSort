@@ -1,3 +1,3 @@
-from darksort.app import main
+from darksort.cli import main
 
 raise SystemExit(main())

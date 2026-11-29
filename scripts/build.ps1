@@ -40,6 +40,9 @@ $originalCacheDir = $env:PYINSTALLER_CONFIG_DIR
 
 Push-Location -LiteralPath $projectRoot
 try {
+    & $pythonExe scripts/winsparkle.py
+    if ($LASTEXITCODE -ne 0) { throw 'WinSparkle preparation failed.' }
+    $winSparkle = Join-Path $projectRoot 'build/WinSparkle-0.9.4'
     # Qt links against Windows ICU. Other tool directories can contain incompatible DLLs with the same name.
     $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $projectRoot 'build/pyinstaller-cache'
@@ -47,6 +50,9 @@ try {
         --distpath $releaseDir `
         --icon src/darksort/assets/darksort.ico `
         --add-data src/darksort/assets/darksort.ico:darksort/assets `
+        --add-binary "$winSparkle/WinSparkle.dll:darksort/assets" `
+        --add-data "$winSparkle/WinSparkle-LICENSE.txt:darksort/assets" `
+        --add-data packaging/update-public-key.txt:darksort/assets `
         --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtQml `
         --exclude-module PySide6.QtQuick scripts/launch.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
@@ -70,6 +76,8 @@ try {
     }
 
     Copy-Item -LiteralPath "$projectRoot/packaging/使用说明.txt" -Destination $bundleDir
+    & $pythonExe scripts/release_update.py manifest $bundleDir $appVersion
+    if ($LASTEXITCODE -ne 0) { throw 'Update manifest creation failed.' }
     $zipPath = Join-Path $distDir "DarkSort-$appVersion-windows-x64.zip"
     Compress-Archive -LiteralPath $bundleDir -DestinationPath $zipPath -Force
 

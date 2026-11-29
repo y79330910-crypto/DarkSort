@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+from copy import deepcopy
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -35,8 +38,10 @@ from PySide6.QtWidgets import (
 from darksort.ai_client import (
     AIError,
     AIProvider,
+    AIRequestCancelled,
     AISettingsStore,
     chat_endpoint,
+    check_cancelled,
     request_chat,
     request_text,
 )
@@ -55,25 +60,50 @@ from darksort.ai_tasks import (
     redact,
     short_field,
 )
+from darksort.assistant_tools import SCOPE_LABELS, AssistantData, ToolAccess, request_tool_chat
 from darksort.mod_text_batch import MOD_TEXT_BATCH_PROMPT
-from darksort.plan_query import PlanLookup, in_reply_order, lookup_plan
+from darksort.plan_query import PlanLookup, in_reply_order
+from darksort.redaction import redact_diagnostic_text
+from darksort.tool_runtime import PLAN_READ, QUESTION_LIMIT, LookupContext
 from darksort.ui.plan_dialogs import text_view
 from darksort.ui.theme import current_theme
 
 MAX_CHAT_EVIDENCE_BYTES = 48_000
 
 
-def invoke_ai(results, provider, prompt, payload, purpose):
+def invoke_ai(results, provider, prompt, payload, purpose, operations, operation, stopped, tools):
     try:
-        if isinstance(payload, str):
+        if tools:
+            text = request_tool_chat(
+                provider, prompt, payload, access=tools, purpose=purpose, parent=operation,
+                cancelled=stopped.is_set, progress=lambda message: results.put(("tool", message)),
+            )
+        elif isinstance(payload, str):
             text = request_text(provider, prompt, payload, purpose=purpose)
         else:
             text = request_chat(provider, prompt, payload, purpose=purpose)
+        check_cancelled(stopped.is_set)
+    except Exception as exc:
+        if isinstance(exc, AIRequestCancelled) or stopped.is_set():
+            if operation:
+                operations.record(operation, "cancelled")
+            return
+        expected = isinstance(exc, AIError)
+        message = str(exc) if expected else "处理 AI 请求时发生错误，请检查服务配置后重试。"
+        if operation:
+            operations.record(
+                operation, "failed", code="AI_REQUEST_FAILED" if expected else "AI_UNEXPECTED",
+                error=exc, secret=provider.api_key,
+            )
+            message += f"\n操作编号：{operation.op_id}"
+        results.put((False, AIError(
+            message, retry_after=exc.retry_after if expected else None,
+            truncated=exc.truncated if expected else False,
+        )))
+    else:
+        if operation:
+            operations.record(operation, "succeeded")
         results.put((True, text))
-    except AIError as exc:
-        results.put((False, AIError(str(exc), retry_after=exc.retry_after, truncated=exc.truncated)))
-    except Exception:
-        results.put((False, AIError("处理 AI 请求时发生错误，请检查服务配置后重试。")))
 
 
 class AIRequest(QObject):
@@ -81,10 +111,14 @@ class AIRequest(QObject):
     failed = Signal(str)
     busy_changed = Signal(bool)
     elapsed_changed = Signal(int)
+    tool_changed = Signal(str)
 
-    def __init__(self, parent):
+    def __init__(self, parent, operations=None):
         super().__init__(parent)
         self.results = None
+        self.stopped = None
+        self.operations = operations
+        self.operation = None
         self.error = None
         self.timer = QTimer(self)
         self.timer.setInterval(90)
@@ -92,39 +126,58 @@ class AIRequest(QObject):
         if isinstance(parent, QDialog):
             parent.finished.connect(self.stop)
 
-    def start(self, provider, prompt, payload, *, purpose="chat"):
+    def start(self, provider, prompt, payload, *, purpose="chat", tools=None):
         if self.results is not None:
             return
         self.error = None
         self.results = SimpleQueue()
+        self.stopped = Event()
         self.started_at = monotonic()
         self.last_elapsed = 0
-        Thread(target=invoke_ai, args=(self.results, provider, prompt, payload, purpose), daemon=True).start()
+        self.operation = self.operations.start(f"ai.{purpose}", "worker") if self.operations else None
+        Thread(
+            target=invoke_ai,
+            args=(self.results, provider, prompt, payload, purpose, self.operations, self.operation,
+                  self.stopped, tools),
+            daemon=True,
+        ).start()
         self.timer.start()
         self.busy_changed.emit(True)
 
     def stop(self):
+        if self.stopped:
+            self.stopped.set()
+        if self.operation:
+            self.operations.record(self.operation, "wait_stopped")
+        self.reset()
+
+    def reset(self):
         self.timer.stop()
         self.results = None
+        self.stopped = None
+        self.operation = None
 
     def poll(self):
-        if self.results is None:
-            return
-        try:
-            success, message = self.results.get_nowait()
-        except Empty:
-            elapsed = int(monotonic() - self.started_at)
-            if elapsed != self.last_elapsed:
-                self.last_elapsed = elapsed
-                self.elapsed_changed.emit(elapsed)
-            return
-        self.stop()
-        self.busy_changed.emit(False)
-        if success:
-            self.completed.emit(message)
-        else:
-            self.error = message
-            self.failed.emit(str(message))
+        results = self.results
+        while results is not None and self.results is results:
+            try:
+                success, message = results.get_nowait()
+            except Empty:
+                elapsed = int(monotonic() - self.started_at)
+                if elapsed != self.last_elapsed:
+                    self.last_elapsed = elapsed
+                    self.elapsed_changed.emit(elapsed)
+                return
+            if success == "tool":
+                self.tool_changed.emit(message)
+                continue
+            self.reset()
+            self.busy_changed.emit(False)
+            if success:
+                self.completed.emit(message)
+            else:
+                self.error = message
+                self.failed.emit(str(message))
 
 
 def plain_label(text="", name="muted"):
@@ -201,7 +254,7 @@ class AISettingsDialog(QDialog):
         self.save.setObjectName("primary")
         self.probe.clicked.connect(self.test_connection)
         self.save.clicked.connect(self.save_provider)
-        self.job = AIRequest(self)
+        self.job = AIRequest(self, getattr(parent, "operations", None))
         self.job.completed.connect(self.show_test_success)
         self.job.failed.connect(self.status.setText)
         self.job.busy_changed.connect(self.set_busy)
@@ -288,7 +341,7 @@ class ModTextDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self.job = AIRequest(self)
+        self.job = AIRequest(self, owner.operations)
         self.job.completed.connect(self.show_suggestion)
         self.job.failed.connect(self.status.setText)
         self.job.busy_changed.connect(self.set_busy)
@@ -355,6 +408,8 @@ class AssistantTurn:
     lookup_scope: str = ""
     evidence: str = ""
     plan_ids: tuple[str, ...] = ()
+    tool_access: ToolAccess | None = None
+    tool_stamp: tuple | None = None
 
 
 class AssistantPanel(QDialog):
@@ -433,6 +488,19 @@ class AssistantPanel(QDialog):
         self.detach = self.control("移除", self.detach_context)
         references.addWidget(self.detach)
         layout.addLayout(references)
+        self.sharing = QWidget(self)
+        sharing = QHBoxLayout(self.sharing)
+        sharing.setContentsMargins(0, 0, 0, 0)
+        sharing.addWidget(plain_label("本轮可发送资料"))
+        self.tool_scope = QComboBox(self.sharing)
+        self.tool_scope.setAccessibleName("本轮可发送资料")
+        self.tool_scope.setToolTip(
+            "原有文本问答使用关键词查询和手动附件。选择工具范围后发送，"
+            "允许当前模型收到该范围内按需取得的脱敏资料。"
+        )
+        self.tool_scope.currentIndexChanged.connect(self.update_controls)
+        sharing.addWidget(self.tool_scope, 1)
+        layout.addWidget(self.sharing)
         self.editor = QPlainTextEdit(objectName="assistantInput")
         self.editor.setAccessibleName("输入问题")
         self.editor.setFixedHeight(84)
@@ -451,11 +519,12 @@ class AssistantPanel(QDialog):
         send_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self.editor)
         send_shortcut.activated.connect(self.send.click)
 
-        self.job = AIRequest(self)
+        self.job = AIRequest(self, owner.operations)
         self.job.completed.connect(self.receive)
         self.job.failed.connect(self.fail)
         self.job.busy_changed.connect(self.update_controls)
         self.job.elapsed_changed.connect(self.show_wait_time)
+        self.job.tool_changed.connect(self.show_tool_progress)
         self.set_mode("chat")
 
     @staticmethod
@@ -469,6 +538,13 @@ class AssistantPanel(QDialog):
         if self.job.results is not None:
             return
         self.mode = mode
+        with QSignalBlocker(self.tool_scope):
+            self.tool_scope.clear()
+            self.tool_scope.addItem("原有文本问答", "")
+            scopes = SCOPE_LABELS if mode == "chat" else ("diagnostics",) if mode == "log" else ()
+            for scope in scopes:
+                self.tool_scope.addItem(SCOPE_LABELS[scope], scope)
+        self.sharing.setVisible(mode != "sort")
         self.mode_buttons[mode].setChecked(True)
         self.editor.setPlaceholderText({
             "chat": "例如「我加了哪些扩展或者怪物 Mod？」「看看第二个的文件」",
@@ -483,20 +559,28 @@ class AssistantPanel(QDialog):
             self.lookup_profile = self.owner.profile.id
             self.last_lookup = None
             self.history.clear()
+            self.clear_tool_scope()
         provider = self.owner.ai_provider
+        if self.pending and self.pending.tool_stamp and not self.tool_stamp_matches(self.pending):
+            self.job.stop()
+            self.pending = None
+            self.clear_tool_scope()
+            self.status.setText("方案或接口已变化，本轮工具请求已停止。")
         destination = f"{provider.model}  ·  {provider.destination}" if provider.model else "尚未接入 AI"
         if provider.model and not provider.configured:
             destination += "  ·  本次尚未填写 API Key"
         self.destination.setText(destination)
         busy = self.job.results is not None
-        for widget in (self.new_chat, self.settings, self.attach, self.editor, *self.mode_buttons.values()):
+        for widget in (
+            self.new_chat, self.settings, self.attach, self.editor, self.tool_scope, *self.mode_buttons.values(),
+        ):
             widget.setEnabled(not busy)
         if self.mode == "sort":
             label = f"附带当前方案 · {len(self.owner.resolved)} 个 Mod"
         elif self.attachment:
             label = self.attachment.label
         elif self.mode == "log":
-            label = "先附一份日志"
+            label = "本轮可查询 DarkSort 应用日志" if self.tool_scope.currentData() else "先附一份日志"
         else:
             name = redact(self.owner.profile.name, provider.api_key)
             label = f"使用方案「{name}」 · {len(self.owner.resolved)} 个 Mod"
@@ -511,7 +595,7 @@ class AssistantPanel(QDialog):
         if self.mode == "sort":
             sendable = len(self.owner.resolved) >= 2
         elif self.mode == "log":
-            sendable = bool(self.attachment and self.attachment.kind == "log")
+            sendable = bool(self.tool_scope.currentData() or (self.attachment and self.attachment.kind == "log"))
         else:
             sendable = bool(content or self.attachment)
         self.preview.setEnabled(sendable and not busy)
@@ -536,13 +620,19 @@ class AssistantPanel(QDialog):
         if old.endpoint != self.owner.ai_provider.endpoint:
             self.history.clear()
             self.status.setText("已切换接口。后续提问从新的上下文开始。")
+        if old != self.owner.ai_provider:
+            self.clear_tool_scope()
         self.update_controls()
+
+    def clear_tool_scope(self):
+        with QSignalBlocker(self.tool_scope):
+            self.tool_scope.setCurrentIndex(0)
 
     def render_chat(self):
         theme = current_theme()
         rows = []
         for role, text in self.transcript:
-            author = {"user": "你", "local": "本机查询", "assistant": "AI 助手"}[role]
+            author = {"user": "你", "local": "本机查询", "assistant": "AI 助手", "tool": "工具调用"}[role]
             color = theme.muted if role == "user" else theme.accent
             content = escape(text).replace("\n", "<br>")
             rows.append(
@@ -602,9 +692,10 @@ class AssistantPanel(QDialog):
 
     def prepare(self):
         provider = self.owner.ai_provider
+        scope = self.tool_scope.currentData()
         question = self.editor.toPlainText().strip()
-        if len(question) > 2500:
-            raise AIError("问题最多 2500 字。较长的日志可用「附日志」添加。")
+        if len(question) > QUESTION_LIMIT:
+            raise AIError(f"问题最多 {QUESTION_LIMIT} 字。较长的日志可用「附日志」添加。")
         clean = redact(question, provider.api_key)
         if self.mode == "sort":
             payload, count, context = self.owner.prepare_ai_sort(clean)
@@ -614,19 +705,26 @@ class AssistantPanel(QDialog):
                 display, sort_context=context, sort_count=count,
             )
         attachment = self.attachment
-        if self.mode == "log" and (not attachment or attachment.kind != "log"):
+        if self.mode == "log" and not scope and (not attachment or attachment.kind != "log"):
             raise AIError("请先附上日志。")
-        if not clean and not attachment:
+        if not clean and not attachment and not (self.mode == "log" and scope):
             raise AIError("请先输入问题。")
         display = clean or ("请整理这份日志。" if self.mode == "log" else "请解释这条提醒。")
         payload = display
         lookup = None
         evidence = ""
-        if self.mode == "chat" and clean and not attachment:
-            lookup = lookup_plan(
-                question, self.owner.resolved, self.owner.classifications,
-                previous=self.last_lookup, selected=self.owner.assistant_plan_selection(),
+        if self.mode == "chat" and clean and not attachment and (not scope or scope == "plan"):
+            result = self.owner.tools.invoke(
+                "plan.lookup", {"question": question},
+                context=LookupContext(
+                    self.owner.resolved, self.owner.classifications, previous=self.last_lookup,
+                    selected=self.owner.assistant_plan_selection(), metadata_only=bool(scope),
+                ),
+                permissions={PLAN_READ}, source="assistant",
             )
+            if not result.succeeded:
+                raise AIError(result.failure_message)
+            lookup = result.value
             if lookup:
                 evidence = self.lookup_text(lookup, provider.api_key)
                 excerpt = evidence
@@ -639,15 +737,54 @@ class AssistantPanel(QDialog):
         if attachment:
             payload += "\n\n附带资料\n" + redact(attachment.text, provider.api_key)
         prompt = LOG_PROMPT if self.mode == "log" else CHAT_PROMPT
-        context = tuple((role, redact(content, provider.api_key)) for role, content in self.history)
+        context = () if scope else tuple(
+            (role, redact(content, provider.api_key)) for role, content in self.history
+        )
+        if scope:
+            payload = redact_diagnostic_text(payload, provider.api_key)
         messages = (("user", payload),) if self.mode == "log" else (*context, ("user", payload))
         history_label = payload[:3200] if lookup or (attachment and attachment.kind == "problem") else display
         if attachment:
             display += "\n" + attachment.label
+        access = stamp = None
+        if scope:
+            access = self.prepare_tools(scope, provider, attachment)
+            stamp = (self.owner.sort_context(), self.owner._file_version, provider)
+            display += "\n授权追加资料 · " + SCOPE_LABELS[scope]
         return AssistantTurn(
             prompt, messages, display, history_label, lookup=lookup,
             lookup_scope=self.owner.profile.id if self.mode == "chat" else "", evidence=evidence,
             plan_ids=tuple(row.entry.id for row in self.owner.resolved) if lookup and lookup.matches else (),
+            tool_access=access, tool_stamp=stamp,
+        )
+
+    def prepare_tools(self, scope, provider, attachment):
+        external = None
+        if scope == "diagnostics" and attachment and attachment.kind == "log":
+            try:
+                from darksort.log_diagnosis import TextLog
+            except Exception:
+                raise AIError("诊断模块暂时无法使用，可使用原有文本问答发送这份日志。") from None
+            excerpt = re.sub(r"(?m)^\[L\d+\] ", "", attachment.text)
+            external = TextLog("本轮日志摘录", excerpt, clipped=True)
+        lookup = LookupContext(
+            list(self.owner.resolved), dict(self.owner.classifications), previous=self.last_lookup,
+            selected=self.owner.assistant_plan_selection(), metadata_only=True,
+        )
+        data = AssistantData(
+            deepcopy(self.owner.profile), lookup, deepcopy(self.owner.rule_marks()),
+            tuple(self.owner.plan_problems), self.owner.ordered_report,
+            self.owner.operations, external, provider.api_key,
+        )
+        return ToolAccess(self.owner.tools, data, scope)
+
+    def tool_stamp_matches(self, turn):
+        if not turn.tool_stamp:
+            return True
+        context, file_version, provider = turn.tool_stamp
+        return (
+            provider == self.owner.ai_provider and file_version == self.owner._file_version
+            and self.owner.sort_context_matches(context)
         )
 
     def lookup_text(self, lookup, secret):
@@ -670,6 +807,12 @@ class AssistantPanel(QDialog):
         layout = QVBoxLayout(dialog)
         label = f"将发送给 {provider.destination}" if provider.configured else "保存 AI 接入设置后可以发送。"
         layout.addWidget(plain_label(label))
+        if turn.tool_access:
+            scope = turn.tool_access.scope
+            source = ""
+            if scope == "diagnostics":
+                source = " · 本轮选中的日志" if turn.tool_access.data.external_log else " · 应用日志"
+            layout.addWidget(plain_label(f"允许模型追加查询和接收 · {SCOPE_LABELS[scope]}{source}"))
         content = "\n\n".join(
             f"{'你的信息' if role == 'user' else '此前的 AI 回复'}\n{body}"
             for role, body in turn.messages
@@ -688,6 +831,9 @@ class AssistantPanel(QDialog):
                 self.update_controls()
                 return
             if provider != self.owner.ai_provider:
+                if turn.tool_access:
+                    self.status.setText("接口已变化，请重新选择本轮资料范围再发送。")
+                    return
                 turn = self.prepare()
         except AIError as exc:
             self.status.setText(str(exc))
@@ -697,7 +843,9 @@ class AssistantPanel(QDialog):
             self.proposal = None
         self.add_message("user", turn.display)
         self.show_wait_time(0)
-        self.job.start(self.owner.ai_provider, turn.prompt, turn.messages, purpose=self.mode)
+        self.job.start(
+            self.owner.ai_provider, turn.prompt, turn.messages, purpose=self.mode, tools=turn.tool_access,
+        )
 
     def remember_lookup(self, lookup):
         if lookup and (lookup.focus or lookup.matches or lookup.topics):
@@ -707,8 +855,17 @@ class AssistantPanel(QDialog):
         action = f"AI 正在排序 {self.pending.sort_count} 个 Mod" if self.pending and self.pending.sort_count else "AI 正在回复"
         self.status.setText(f"{action} · 已等待 {seconds} 秒")
 
+    def show_tool_progress(self, message):
+        if self.pending and self.pending.tool_access and self.tool_stamp_matches(self.pending):
+            self.add_message("tool", message)
+
     def receive(self, result):
         turn, self.pending = self.pending, None
+        if not turn:
+            return
+        if not self.tool_stamp_matches(turn):
+            self.status.setText("方案或接口已变化，已丢弃本轮工具结果。")
+            return
         if turn.lookup_scope and turn.lookup_scope != self.owner.profile.id:
             self.status.setText("已切换方案。再次发送可查询当前方案。")
             return
@@ -726,7 +883,8 @@ class AssistantPanel(QDialog):
             answer = redact(result, secret)
             if turn.lookup:
                 self.remember_lookup(in_reply_order(turn.lookup, answer, turn.plan_ids))
-            self.history = [*self.history, ("user", turn.history_label[:3200]), ("assistant", answer[:3200])][-8:]
+            if not turn.tool_access:
+                self.history = [*self.history, ("user", turn.history_label[:3200]), ("assistant", answer[:3200])][-8:]
             self.detach_context()
             self.set_mode("chat")
         self.editor.clear()
@@ -737,6 +895,11 @@ class AssistantPanel(QDialog):
 
     def fail(self, message):
         turn, self.pending = self.pending, None
+        if not turn:
+            return
+        if not self.tool_stamp_matches(turn):
+            self.status.setText("方案或接口已变化，已丢弃本轮工具结果。")
+            return
         if turn and turn.lookup and turn.lookup_scope == self.owner.profile.id:
             self.remember_lookup(turn.lookup)
             self.last_answer = turn.evidence
@@ -748,6 +911,7 @@ class AssistantPanel(QDialog):
     def stop_request(self):
         self.job.stop()
         self.pending = None
+        self.clear_tool_scope()
         self.status.setText("已停止等待。可以改写消息后再发送。")
         self.update_controls()
 

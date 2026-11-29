@@ -1,0 +1,12 @@
+[2026-01-01 10:10:00] ERROR Workshop ID=1001 找不到 heroes/crusader/skill2.info.darkest，地址 0xA122
+    at LoadResource
+[2026-01-01 10:10:01] ERROR Workshop ID=1001 找不到 heroes/crusader/skill2.info.darkest，地址 0xB322
+    at LoadResource
+[2026-01-01 10:10:02] ERROR Workshop ID=1002 找不到 heroes/crusader/skill2.info.darkest，地址 0xB322
+    at LoadResource
+[2026-01-01 10:10:03] ERROR Workshop ID=1001 找不到 heroes/crusader/skill3.info.darkest，地址 0xC432
+    at LoadResource
+[2026-01-01 10:10:04] WARNING 仅报告同名文件 skill2.info.darkest
+[2026-01-01 10:10:05] FATAL 独立的启动异常
+    File "D:\Private Files\tester\boot.py", line 42, in boot
+    Authorization: Bearer fake-fixture-secret

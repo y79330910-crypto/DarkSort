@@ -200,6 +200,8 @@ def create_menus(window):
     window.issues_button = tools.addAction("扫描提示", window.show_issues)
     window.issues_button.setEnabled(False)
     window.conflict_button = tools.addAction("冲突排查", window.show_conflicts)
+    tools.addAction("操作记录…", window.show_operations)
+    tools.addAction("日志诊断…", window.show_log_diagnostics)
     tools.addAction("方案历史…", window.show_history)
     tools.addAction("打开数据目录", window.open_data_folder)
 
@@ -216,6 +218,7 @@ def create_menus(window):
     help_ = menu.addMenu("帮助")
     guide = help_.addAction("功能与入口…", window.show_feature_guide)
     guide.setShortcut(QKeySequence.StandardKey.HelpContents)
+    help_.addAction("更新设置…", window.show_update_settings)
     help_.addAction(
         "键盘快捷键",
         lambda: window.show_text(
@@ -267,9 +270,30 @@ def create_toolbar(window):
     lane.addWidget(button("AI 助手", lambda: window.open_ai_assistant(), name="assistantButton"))
     window.save_button = button("保存方案", window.save_profile, name="saveProfile")
     lane.addWidget(window.save_button)
-    open_campaign = button("带方案开新档…", lambda: window.open_new_campaign(), name="newCampaign")
-    open_campaign.setToolTip("用当前计划启动游戏，新档第一次进入时预载整套 Mod")
-    lane.addWidget(open_campaign)
+    launch_controls = QHBoxLayout()
+    launch_controls.setSpacing(2)
+    window.game_launch_button = button(
+        "", lambda: window.open_game_launch(direct=window.settings.game_launch_mode == "direct"), name="newCampaign",
+    )
+    launch_controls.addWidget(window.game_launch_button)
+    launch_options = QToolButton(objectName="launchOptions")
+    launch_options.setIcon(icon("down"))
+    launch_options.setProperty("glyph", "down")
+    launch_options.setFixedWidth(26)
+    launch_options.setAccessibleName("游戏启动模式")
+    launch_options.setToolTip("切换游戏启动模式")
+    launch_options.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+    launch_menu = QMenu(launch_options)
+    window.game_launch_actions = {}
+    for mode, caption in (("campaign", "带方案开新档"), ("direct", "直接启动游戏")):
+        action = launch_menu.addAction(caption)
+        action.setCheckable(True)
+        action.triggered.connect(lambda _checked=False, mode=mode: window.set_game_launch_mode(mode))
+        window.game_launch_actions[mode] = action
+    launch_options.setMenu(launch_menu)
+    launch_controls.addWidget(launch_options)
+    window.refresh_game_launch_mode()
+    lane.addLayout(launch_controls)
     lane.addWidget(button("应用到存档…", window.manage_saves, name="applySave"))
     return toolbar
 

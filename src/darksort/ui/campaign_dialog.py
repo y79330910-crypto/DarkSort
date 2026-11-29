@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from darksort.adapters.campaigns import launch_campaign
+from darksort.adapters.campaigns import launch_campaign, launch_game
 from darksort.adapters.launch_options import parse_launch_options, read_steam_launch_options
 from darksort.models import path_key
 from darksort.ui.plan_dialogs import text_view
@@ -28,25 +28,27 @@ from darksort.ui.plan_dialogs import text_view
 class CampaignDialog(QDialog):
     def __init__(
         self, data_dir, targets, profile_name, resolved, installed, parent=None, *,
-        rules=(), launch_preferences=None, steam_roots=(),
+        rules=(), launch_preferences=None, steam_roots=(), direct=False,
     ):
         super().__init__(parent)
         self.data_dir = data_dir
         self.resolved = list(resolved)
         self.installed = list(installed)
         self.rules = tuple(rules)
+        self.direct = direct
         self.process = None
         self.launch_preference = None
         self.preferences = {key: value.copy() for key, value in (launch_preferences or {}).items()}
         self.steam_roots = tuple(steam_roots)
         self.steam_options = self.steam_error = ""
-        self.setWindowTitle("带方案开新档")
-        self.resize(650, 485)
+        self.setWindowTitle("直接启动游戏" if direct else "带方案开新档")
+        self.resize(650, 180 if direct else 485)
         layout = QVBoxLayout(self)
-        heading = QLabel(f"{profile_name} · {len(self.resolved)} 个 Mod", objectName="section")
-        heading.setTextFormat(Qt.TextFormat.PlainText)
-        heading.setWordWrap(True)
-        layout.addWidget(heading)
+        if not direct:
+            heading = QLabel(f"{profile_name} · {len(self.resolved)} 个 Mod", objectName="section")
+            heading.setTextFormat(Qt.TextFormat.PlainText)
+            heading.setWordWrap(True)
+            layout.addWidget(heading)
 
         self.game = QComboBox()
         self.game.setAccessibleName("启动的游戏安装")
@@ -54,6 +56,21 @@ class CampaignDialog(QDialog):
             self.game.addItem(target.label, target)
         layout.addWidget(self.game)
         self.build_launch_options(layout)
+        if not direct:
+            self.build_profile_preview(layout)
+
+        controls = QDialogButtonBox()
+        label = "启动游戏" if direct else "带方案启动游戏"
+        self.launch_button = controls.addButton(label, QDialogButtonBox.ButtonRole.ActionRole)
+        self.launch_button.setObjectName("primary")
+        self.launch_button.clicked.connect(self.launch)
+        controls.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        controls.rejected.connect(self.reject)
+        layout.addWidget(controls)
+        self.game.currentIndexChanged.connect(self.select_game)
+        self.select_game()
+
+    def build_profile_preview(self, layout):
         guide = QLabel(
             "启动后在游戏主菜单选择空档位或刚建的新档。"
             "本次启动后第一个打开的战役会使用下方清单。\n"
@@ -69,16 +86,6 @@ class CampaignDialog(QDialog):
             lines.append(f"{index:02d}  {name}")
         order.setPlainText("\n".join(lines) if lines else "当前方案没有启用的 Mod。")
         layout.addWidget(order, 1)
-
-        controls = QDialogButtonBox()
-        self.launch_button = controls.addButton("带方案启动游戏", QDialogButtonBox.ButtonRole.ActionRole)
-        self.launch_button.setObjectName("primary")
-        self.launch_button.clicked.connect(self.launch)
-        controls.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
-        controls.rejected.connect(self.reject)
-        layout.addWidget(controls)
-        self.game.currentIndexChanged.connect(self.select_game)
-        self.select_game()
 
     def build_launch_options(self, layout):
         heading = QHBoxLayout()
@@ -173,7 +180,7 @@ class CampaignDialog(QDialog):
     def update_preview(self):
         source = self.option_mode.currentText()
         try:
-            options = parse_launch_options(self.option_text.text())
+            options = parse_launch_options(self.option_text.text(), replace_profile=not self.direct)
         except (OSError, ValueError) as exc:
             self.options_summary.setText(f"{source} · 需要调整参数")
             self.option_preview.setText(str(exc))
@@ -185,7 +192,8 @@ class CampaignDialog(QDialog):
             preview = self.steam_error
         else:
             summary = f"{source} · {len(options.arguments)} 个附加参数"
-            preview = subprocess.list2cmdline(options.arguments) if options.arguments else "仅加载当前方案"
+            no_arguments = "无附加参数" if self.direct else "仅加载当前方案"
+            preview = subprocess.list2cmdline(options.arguments) if options.arguments else no_arguments
         if options.replaced_profile:
             summary += " · 使用当前方案清单"
             preview += "\n检测到已有 -mod_profile。本次使用当前方案的清单。"
@@ -199,10 +207,14 @@ class CampaignDialog(QDialog):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            self.process = launch_campaign(
-                target, self.data_dir, self.resolved, self.installed,
-                rules=self.rules, launch_options=self.option_text.text(),
-            )
+            options = self.option_text.text()
+            if self.direct:
+                self.process = launch_game(target, launch_options=options)
+            else:
+                self.process = launch_campaign(
+                    target, self.data_dir, self.resolved, self.installed,
+                    rules=self.rules, launch_options=options,
+                )
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             error = str(exc)
         else:

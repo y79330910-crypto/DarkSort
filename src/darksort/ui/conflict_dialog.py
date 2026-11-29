@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from darksort.conflicts import ConflictReport, analyze_conflicts
+from darksort.conflicts import ConflictReport
+from darksort.tool_runtime import FILES_READ, ConflictContext
 from darksort.ui.mod_list import ROLE
 from darksort.ui.theme import current_theme, icon
 
@@ -26,19 +27,22 @@ class ConflictWorker(QThread):
     progress = Signal(int, int, str)
     completed = Signal(object)
 
-    def __init__(self, entries, parent):
+    def __init__(self, entries, parent, *, tools, operation=None):
         super().__init__(parent)
         self.entries = list(entries)
+        self.tools = tools
+        self.operation_parent = operation
 
     def run(self):
-        try:
-            result = analyze_conflicts(
-                self.entries, progress=self.progress.emit,
-                cancelled=self.isInterruptionRequested,
-            )
-        except (OSError, ValueError) as exc:
-            result = ConflictReport(issues=(f"分析失败 · {exc}",), failed=True)
-        self.completed.emit(result)
+        result = self.tools.invoke(
+            "conflicts.check", {},
+            context=ConflictContext(self.entries, self.progress.emit, self.isInterruptionRequested),
+            permissions={FILES_READ}, source="worker", parent=self.operation_parent,
+        )
+        report = result.value
+        if report is None:
+            report = ConflictReport(issues=(result.failure_message,), failed=True)
+        self.completed.emit(report)
 
 
 def plain_label(text="", name=""):

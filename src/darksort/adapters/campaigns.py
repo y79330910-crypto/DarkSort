@@ -46,12 +46,21 @@ def supports_launch_profile(executable: Path) -> bool:
     )
 
 
-def discover_launch_targets(game_roots: list[Path]) -> list[LaunchTarget]:
+def is_game_executable(executable: Path) -> bool:
+    try:
+        with executable.open("rb") as stream:
+            return stream.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def discover_launch_targets(game_roots: list[Path], *, require_profile: bool = True) -> list[LaunchTarget]:
+    supported = supports_launch_profile if require_profile else is_game_executable
     targets = []
     for root in dict.fromkeys(path.resolve() for path in game_roots):
         for relative, steam in EXECUTABLES:
             executable = (root / relative).resolve()
-            if executable.is_relative_to(root) and supports_launch_profile(executable):
+            if executable.is_relative_to(root) and supported(executable):
                 targets.append(LaunchTarget(root, executable, steam))
                 break
     return targets
@@ -88,12 +97,25 @@ def write_launch_profile(data_dir: Path, root: Path, mods: tuple[SavedMod, ...])
     return target, argument
 
 
-def start_game(target: LaunchTarget, profile_argument: str, launch_args=()) -> subprocess.Popen:
-    arguments = [str(target.executable), "-mod_profile", profile_argument, *launch_args]
+def start_game(target: LaunchTarget, profile_argument: str | None, launch_args=()) -> subprocess.Popen:
+    arguments = [str(target.executable)]
+    if profile_argument is not None:
+        arguments.extend(("-mod_profile", profile_argument))
+    arguments.extend(launch_args)
     with external_program_environment() as env:
         if env is None:
             return subprocess.Popen(arguments, cwd=target.root)
         return subprocess.Popen(arguments, cwd=target.root, env=env)
+
+
+def launch_game(target: LaunchTarget, *, launch_options="") -> subprocess.Popen:
+    extra = parse_launch_options(launch_options, replace_profile=False)
+    require_game_stopped(require_steam=target.steam)
+    if not target.executable.resolve().is_relative_to(target.root) or not is_game_executable(target.executable):
+        raise ValueError("游戏文件已变化，请重新扫描 DD1 的安装位置。")
+    if target.steam:
+        validate_steam_installation(target)
+    return start_game(target, None, extra.arguments)
 
 
 def launch_campaign(

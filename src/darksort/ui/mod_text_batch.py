@@ -63,7 +63,7 @@ class ModTextBatchPanel(QFrame):
         layout.addLayout(row)
         self.details = plain_label()
         layout.addWidget(self.details)
-        self.job = AIRequest(self)
+        self.job = AIRequest(self, owner.operations)
         self.job.completed.connect(self.receive)
         self.job.failed.connect(self.fail)
         self.job.elapsed_changed.connect(self.update_wait)

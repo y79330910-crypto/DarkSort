@@ -394,12 +394,17 @@ class GroupMemberTree(QTreeWidget):
         item = self.currentItem()
         if not item or not item.parent():
             return
-        group_id = item.parent().data(0, ROLE)
-        entry = item.data(0, ROLE).entry
-        member_id = entry.id
-        self.dragged = (group_id, member_id)
-        payload = {"side": "group-member", "profile_id": self.profile_id,
-                   "group_id": group_id, "member_id": member_id, "references": [entry.reference]}
+        selected = [row for row in self.selectedItems() if row.parent() and row.parent().isExpanded()]
+        if item not in selected:
+            selected = [item]
+        selected.sort(key=lambda row: (self.indexOfTopLevelItem(row.parent()), row.parent().indexOfChild(row)))
+        entries = [row.data(0, ROLE).entry for row in selected]
+        members = [(row.parent().data(0, ROLE), entry.id) for row, entry in zip(selected, entries, strict=True)]
+        self.dragged = members[0] if len(members) == 1 else None
+        payload = {
+            "side": "group-member", "profile_id": self.profile_id, "members": members,
+            "references": list(dict.fromkeys(entry.reference for entry in entries)),
+        }
         mime = QMimeData()
         mime.setData(MIME, json.dumps(payload).encode())
         drag = QDrag(self)
@@ -566,8 +571,10 @@ class ModList(QListWidget):
         event.acceptProposedAction()
 
     def accepts_drag(self, event):
+        source = event.source()
         return (not self.reorder_blocked and event.mimeData().hasFormat(MIME)
-                and isinstance(event.source(), (ModList, GroupDragHandle, GroupMemberTree)))
+                and isinstance(source, (ModList, GroupDragHandle, GroupMemberTree))
+                and not (self.side == "library" and isinstance(source, GroupMemberTree) and source.dragged is None))
 
     def clear_drop_line(self):
         if self.drop_line is not None or self.drop_highlight:

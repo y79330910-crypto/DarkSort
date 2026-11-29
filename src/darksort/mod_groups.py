@@ -44,6 +44,20 @@ def check_complete_locks(profile: Profile, entries) -> None:
             raise ValueError(f"分组只包含联锁「{lock.title}」的一部分。把其余成员加进分组，或先解除联锁。")
 
 
+def insert_group_block(profile: Profile, block: list[ProfileEntry], boundary: int | None) -> list[ProfileEntry]:
+    selected = {entry.id for entry in block}
+    positions = [index for index, entry in enumerate(profile.entries) if entry.id in selected]
+    if boundary is None:
+        boundary = min(positions, default=len(profile.entries))
+    if not 0 <= boundary <= len(profile.entries):
+        raise ValueError("无效的分组插入位置。")
+    boundary = snap_boundary(entry_units(profile.entries, profile.locks), boundary)
+    target = boundary - sum(index < boundary for index in positions)
+    entries = [entry for entry in profile.entries if entry.id not in selected]
+    entries[target:target] = block
+    return entries
+
+
 def enable_group(
     profile: Profile, group: ModGroup, installed: list[ResolvedEntry], boundary: int | None = None,
 ) -> tuple[Profile, int]:
@@ -81,16 +95,7 @@ def enable_group(
     if not block:
         return profile, skipped
 
-    units = entry_units(profile.entries, profile.locks)
-    positions = [index for index, entry in enumerate(profile.entries) if entry.id in selected]
-    if boundary is None:
-        boundary = min(positions, default=len(profile.entries))
-    if not 0 <= boundary <= len(profile.entries):
-        raise ValueError("无效的分组插入位置。")
-    boundary = snap_boundary(units, boundary)
-    target = boundary - sum(index < boundary for index in positions)
-    entries = [entry for entry in profile.entries if entry.id not in selected]
-    entries[target:target] = block
+    entries = insert_group_block(profile, block, boundary)
     locks = profile.locks
     if group.locked:
         locks = [lock for lock in locks if selected.isdisjoint(lock.members)]

@@ -32,6 +32,7 @@ from darksort.adapters.campaigns import discover_launch_targets
 from darksort.adapters.saves import entries_from_slot, require_game_stopped
 from darksort.ai_client import AIError, AIProvider, AISettingsStore
 from darksort.ai_tasks import preview_ai_order, sort_payload
+from darksort.assistant_tools import assistant_specs
 from darksort.classification import Category, Classification, classify_mod
 from darksort.conflicts import ConflictReport, reorder_conflicts
 from darksort.dependencies import check_removal, enable_requirements, required_edges, required_mods
@@ -44,6 +45,7 @@ from darksort.mod_groups import (
     check_complete_locks,
     enable_group,
     groups_for_disabled_locks,
+    insert_group_block,
     members_in_plan,
 )
 from darksort.mod_text_batch import MOD_TEXT_FIELDS
@@ -58,6 +60,7 @@ from darksort.models import (
     ScanResult,
     Source,
 )
+from darksort.operations import OperationLog
 from darksort.profiles import (
     DEFAULT_PROFILE_NAME,
     MAX_ENTRIES,
@@ -84,6 +87,7 @@ from darksort.sharing import (
 )
 from darksort.sorting import browse_key, move_entries, preview_order
 from darksort.tags import TagStore
+from darksort.tool_runtime import PLAN_READ, SortContext, core_tools
 from darksort.ui.ai_dialogs import AISettingsDialog, AssistantPanel, ModTextDialog
 from darksort.ui.appearance import AppearanceDialog, show_artwork
 from darksort.ui.campaign_dialog import CampaignDialog
@@ -94,6 +98,7 @@ from darksort.ui.group_panel import GroupMemberRow, ModGroupDialog
 from darksort.ui.local_mods import NewModDialog, WorkshopCopyDialog
 from darksort.ui.mod_list import ROLE
 from darksort.ui.mod_menu import MenuCommand, ModMenuDialog, popup_mod_menu
+from darksort.ui.operations import OperationLogDialog
 from darksort.ui.path_dialog import PathDialog
 from darksort.ui.plan_dialogs import (
     HistoryDialog,
@@ -136,10 +141,12 @@ class ProfileEdit(QUndoCommand):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, data_dir: Path, *, auto_scan: bool = True):
+    def __init__(self, data_dir: Path, *, auto_scan: bool = True, operations: OperationLog | None = None):
         super().__init__()
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.operations = operations or OperationLog(self.data_dir)
+        self.tools = core_tools(self.operations, assistant_specs())
         self.startup_errors = []
         try:
             self.settings = Settings.load(data_dir)
@@ -185,6 +192,7 @@ class MainWindow(QMainWindow):
         self._rescan_after_worker = False
         self._launched_game = None
         self._close_pending = False
+        self.updates = None
         self._detail_mod: Mod | None = None
         self._detail_target: ModLocation | None = None
         self._note_reference = ""
@@ -209,6 +217,7 @@ class MainWindow(QMainWindow):
         self.file_worker: ConflictWorker | None = None
         self._file_scope = None
         self._file_version = 0
+        self._file_operation_parent = None
         self._sort_basis = None
         self._problem_basis = None
         self._classification_revision = 0
@@ -271,7 +280,7 @@ class MainWindow(QMainWindow):
             index = self.profile_combo.findData(self.profile.id)
             self.profile_combo.setCurrentIndex(index)
 
-    def render_lists(self, *_):
+    def render_lists(self, *_, operation=None):
         if not hasattr(self, "dock"):
             return
         lists = (self.library_list, self.profile_list)
@@ -292,7 +301,7 @@ class MainWindow(QMainWindow):
         self.active_locks = lock_starts(self.profile.entries, self.profile.locks)
         self.lock_by_entry = {member: lock for lock in self.profile.locks for member in lock.members}
         self.profile_list.units = self.plan_units if self.active_locks else []
-        self.refresh_plan_problems()
+        self.refresh_plan_problems(operation=operation)
         used = {entry.mod.key for entry in self.resolved if entry.mod}
         order = self.library_search.order
         if order == "category":
@@ -1453,6 +1462,12 @@ class MainWindow(QMainWindow):
             rules=[replace(rule, enabled=False) if uses_group(rule) else rule for rule in self.profile.rules],
         ))
 
+    def prepare_mod_group_activation(self, profile, group, boundary=None):
+        members = resolve_entries(list(group.members), self.mods)
+        if any(row.mod and row.mod.key in self.file_tool_keys for row in members):
+            raise ValueError("分组包含已转入「游戏文件替换」的 Mod。请先在工具中将它移回普通列表。")
+        return enable_group(profile, group, members, boundary)
+
     def apply_mod_group(self, identity, side, boundary=None):
         group = self.find_mod_group(identity)
         if not group:
@@ -1461,11 +1476,14 @@ class MainWindow(QMainWindow):
             if side == "profile":
                 if boundary is not None and not self.can_reorder_manually():
                     return
-                members = resolve_entries(list(group.members), self.mods)
-                if any(row.mod and row.mod.key in self.file_tool_keys for row in members):
-                    raise ValueError("分组包含已转入「游戏文件替换」的 Mod。请先在工具中将它移回普通列表。")
-                updated, skipped = enable_group(self.profile, group, members, boundary)
-                added = self.apply_activation("整组加入计划", updated)
+                updated, skipped = self.prepare_mod_group_activation(self.profile, group, boundary)
+                if boundary is None:
+                    added = self.apply_activation("整组加入计划", updated)
+                else:
+                    moved = {entry.id for entry in members_in_plan(group, self.profile.entries).values()}
+                    added = self.apply_group_drop("整组加入计划", updated, moved)
+                    if added is None:
+                        return
                 message = f"「{group.title}」已按分组顺序加入计划 · {len(group.members) - skipped} 项。"
                 if skipped:
                     message += f" {skipped} 项未匹配本机安装，已跳过。"
@@ -1711,12 +1729,16 @@ class MainWindow(QMainWindow):
         if arrangement or added:
             self.statusBar().showMessage(f"已{action}。{self.requirement_notice(added) if added else ''}", 5500)
 
-    def apply_activation(self, action, updated, *, roots=()):
+    def prepare_activation(self, updated, *, roots=()):
         previous = {entry.reference for entry in self.profile.entries}
         added_refs = (entry.reference for entry in updated.entries if entry.reference not in previous)
         updated, added = enable_requirements(updated, (*roots, *added_refs), self.mods, self.file_tool_keys)
         if len(updated.entries) > MAX_ENTRIES:
             raise ValueError(f"计划最多 {MAX_ENTRIES} 项。")
+        return updated, added
+
+    def apply_activation(self, action, updated, *, roots=()):
+        updated, added = self.prepare_activation(updated, roots=roots)
         self.edit_profile(action, updated)
         return added
 
@@ -1848,7 +1870,12 @@ class MainWindow(QMainWindow):
             return
         if payload.get("side") == "group-member":
             if payload.get("profile_id") == self.profile.id:
-                self.drop_group_member(side, payload.get("group_id"), payload.get("member_id"), boundary)
+                members = payload.get("members", [[payload.get("group_id"), payload.get("member_id")]])
+                if isinstance(members, list) and all(
+                    isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, str) for value in pair)
+                    for pair in members
+                ):
+                    self.drop_group_members(side, members, boundary)
             return
         if not isinstance(payload.get("values"), list):
             return
@@ -1868,28 +1895,83 @@ class MainWindow(QMainWindow):
         ordered = move_entries(self.profile.entries, indices, snap_boundary(self.plan_units, boundary))
         self.edit_profile("移动 Mod", replace(self.profile, entries=ordered))
 
-    def drop_group_member(self, side, group_id, member_id, boundary):
-        for group, rows in self.group_rows:
-            if group.id != group_id:
-                continue
-            for row in rows:
-                if row.entry.id != member_id:
-                    continue
-                target = row.target
-                if side == "profile" and self.can_reorder_manually():
-                    if target.side == "profile":
-                        self.move_plan_entries([self.plan_positions[target.identity]], boundary)
-                    elif target.side == "library":
-                        if group.locked:
-                            self.apply_mod_group(group.id, side, boundary)
-                        else:
-                            self.add_keys([target.identity], target=boundary)
-                    else:
-                        self.statusBar().showMessage("请先匹配组员，再把它拖入计划。", 5000)
-                elif side == "library" and target.side == "profile":
-                    self.remove_indices([self.plan_positions[target.identity]])
-                return
+    def drop_group_members(self, side, identities, boundary):
+        rows = {(group.id, row.entry.id): (group, row) for group, members in self.group_rows for row in members}
+        if not identities or any(tuple(pair) not in rows for pair in identities):
             return
+        selected = [rows[pair] for pair in dict.fromkeys(map(tuple, identities))]
+        if side == "library":
+            if len(selected) == 1 and (target := selected[0][1].target).side == "profile":
+                self.remove_indices([self.plan_positions[target.identity]])
+            return
+        if side != "profile" or not self.can_reorder_manually():
+            return
+        try:
+            if missing := next((row for _, row in selected if row.target.side == "group"), None):
+                raise ValueError(f"请先匹配组员「{missing.name}」，再把它拖入计划。")
+            updated, member_ids = self.prepare_group_selection(selected, boundary)
+            added = self.apply_group_drop("从分组拖入计划", updated, member_ids)
+            if added is not None:
+                note = self.requirement_notice(added) if added else ""
+                self.statusBar().showMessage(f"已从分组拖入 {len(member_ids)} 项。{note}", 5500)
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc), 6500)
+
+    def prepare_group_selection(self, selected, boundary):
+        working = self.profile
+        locked_groups = {
+            group.id: group for group, row in selected if group.locked and row.target.side == "library"
+        }
+        restored_locks = {}
+        for group in locked_groups.values():
+            working, _ = self.prepare_mod_group_activation(working, group)
+            restored_locks[group.id] = working.locks[-1].members
+
+        resolved = self.resolved if working is self.profile else resolve_entries(working.entries, self.mods)
+        by_install = {row.mod.key: row.entry for row in resolved if row.mod}
+        by_id = {entry.id: entry for entry in working.entries}
+        locks = {member: lock.members for lock in working.locks for member in lock.members}
+        block = {}
+        for group, row in selected:
+            target = row.target
+            if group.id in restored_locks:
+                identities = restored_locks[group.id]
+            elif target.side == "profile":
+                identities = (target.identity,)
+            else:
+                entry = by_install.get(target.identity)
+                if entry is None:
+                    entry = ProfileEntry.from_mod(self.mods_by_key[target.identity], pinned=row.entry.pinned_path)
+                    by_install[target.identity] = entry
+                    by_id[entry.id] = entry
+                identities = (entry.id,)
+            for identity in identities:
+                for linked in locks.get(identity, (identity,)):
+                    block.setdefault(linked, by_id[linked])
+        entries = insert_group_block(self.profile, list(block.values()), boundary)
+        return replace(working, entries=entries), set(block)
+
+    def apply_group_drop(self, action, updated, moved):
+        original, installed, exclusions = self.profile, self.mods, self.file_tool_keys
+        updated, added = self.prepare_activation(updated)
+        before = {entry.id: index for index, entry in enumerate(original.entries, 1)}
+        changes = [
+            f"#{before[entry.id]:02d} → #{index:02d}  {self.display_name(entry.reference, entry.name)}"
+            for index, entry in enumerate(updated.entries, 1)
+            if entry.id in moved and entry.id in before and before[entry.id] != index
+        ]
+        if changes:
+            if not confirmation_dialog(
+                self, "确认 Mod 位置变化",
+                "以下已启用的 Mod 将随拖放移动。序号按完整计划计算。\n\n" + "\n".join(changes),
+                "确认拖入",
+            ):
+                return None
+            if self.profile is not original or self.mods is not installed or self.file_tool_keys is not exclusions:
+                self.statusBar().showMessage("计划或扫描结果已变化，请重新拖放。", 5500)
+                return None
+        self.edit_profile(action, updated)
+        return added
 
     def nudge(self, direction):
         if not self.can_reorder_manually():
@@ -2185,7 +2267,7 @@ class MainWindow(QMainWindow):
         local = preview_order(self.profile, self.resolved, self.classifications, **self.rule_marks())
         if local.blockers:
             raise AIError("当前排序规则互相冲突。请先打开「用户规则」处理。")
-        context = (profile_dict(self.profile), self.scan_result, self._classification_revision, self._order_marks_revision)
+        context = self.sort_context()
         payload = sort_payload(
             self.profile, self.resolved, self.classifications, local, self.ai_provider.api_key, goal=goal,
             **self.rule_marks(),
@@ -2196,6 +2278,9 @@ class MainWindow(QMainWindow):
         preview = preview_ai_order(self.profile, self.resolved, self.classifications, proposal, **self.rule_marks())
         return self.review_sort(preview, title="AI 排序预览", snapshot_reason="AI 排序前", context=context)
 
+    def sort_context(self):
+        return (profile_dict(self.profile), self.scan_result, self._classification_revision, self._order_marks_revision)
+
     def sort_context_matches(self, context):
         return (
             self.scan_result is context[1] and self._classification_revision == context[2]
@@ -2203,10 +2288,15 @@ class MainWindow(QMainWindow):
         )
 
     def sort_profile(self, *, rules_only=False):
-        preview = preview_order(
-            self.profile, self.resolved, None if rules_only else self.classifications, **self.rule_marks(),
+        result = self.tools.invoke(
+            "plan.sort.preview", {"rules_only": rules_only},
+            context=SortContext(self.profile, self.resolved, self.classifications, self.rule_marks()),
+            permissions={PLAN_READ}, source="ui",
         )
-        self.review_sort(preview, rules_only=rules_only)
+        if result.succeeded:
+            self.review_sort(result.value, rules_only=rules_only)
+        else:
+            self.error("排序预览失败", result.failure_message)
 
     def review_sort(self, preview, *, rules_only=False, title=None, snapshot_reason="排序前", context=None):
         self.dock.set_sort(preview)
@@ -2259,12 +2349,12 @@ class MainWindow(QMainWindow):
             self.toggle_utility()
         self.utility.tabs.setCurrentWidget(page)
 
-    def refresh_plan_problems(self):
+    def refresh_plan_problems(self, *, operation=None):
         scope = tuple((row.entry.id, row.mod.key if row.mod else "") for row in self.resolved)
         file_scope = (self.profile.id, frozenset(scope))
         if file_scope != self._file_scope:
             self._file_scope = file_scope
-            self.queue_conflict_check()
+            self.queue_conflict_check(operation=operation)
         sort_basis = (
             scope, tuple(self.profile.rules), tuple(self.profile.locks), tuple(self.profile.mod_groups),
             self._classification_revision, self._order_marks_revision,
@@ -2362,8 +2452,9 @@ class MainWindow(QMainWindow):
         action = "已忽略" if ignoring else "已恢复"
         self.statusBar().showMessage(f"{action} {len(previous ^ updated_keys)} 条提醒。", 4000)
 
-    def queue_conflict_check(self):
+    def queue_conflict_check(self, *, operation=None):
         self._file_version += 1
+        self._file_operation_parent = operation
         self.file_report = None
         if self.file_worker:
             self.file_worker.requestInterruption()
@@ -2374,7 +2465,9 @@ class MainWindow(QMainWindow):
     def start_conflict_check(self):
         if self.file_worker or self._close_pending or not any(row.mod for row in self.resolved):
             return
-        self.file_worker = worker = ConflictWorker(self.resolved, self)
+        self.file_worker = worker = ConflictWorker(
+            self.resolved, self, tools=self.tools, operation=self._file_operation_parent,
+        )
         worker.version = self._file_version
         worker.completed.connect(self.on_conflicts_completed)
         worker.progress.connect(self.on_conflict_progress)
@@ -2410,6 +2503,25 @@ class MainWindow(QMainWindow):
         self.queue_conflict_check()
         self.render_lists()
 
+    def show_operations(self):
+        dialog = OperationLogDialog(self.operations, self, secret=self.ai_provider.api_key)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def show_log_diagnostics(self):
+        try:
+            from darksort.ui.log_diagnosis import LogDiagnosisDialog
+
+            dialog = LogDiagnosisDialog(self)
+        except Exception as exc:
+            operation = self.operations.failure(
+                "diagnostics.open", "ui", exc, code="DIAGNOSTICS_OPEN_FAILED",
+            )
+            self.error("日志诊断无法打开", f"操作编号：{operation.op_id}")
+            return
+        dialog.exec()
+        dialog.deleteLater()
+
     def open_conflict_panel(self):
         self.show_utility_page(self.utility.conflict_panel)
 
@@ -2439,25 +2551,49 @@ class MainWindow(QMainWindow):
             game_paths.append(Path(self.settings.game_path))
         return game_paths
 
+    def refresh_game_launch_mode(self):
+        mode = self.settings.game_launch_mode
+        for value, action in self.game_launch_actions.items():
+            action.setChecked(value == mode)
+        self.game_launch_button.setText(f"{self.game_launch_actions[mode].text()}…")
+        self.game_launch_button.setToolTip(
+            "按所选启动项打开游戏" if mode == "direct" else "用当前计划启动游戏，新档第一次进入时预载整套 Mod"
+        )
+
+    def set_game_launch_mode(self, mode):
+        if mode != self.settings.game_launch_mode:
+            updated = replace(self.settings, game_launch_mode=mode)
+            try:
+                updated.save(self.data_dir)
+            except (OSError, ValueError) as exc:
+                self.error("无法保存启动模式", str(exc))
+            else:
+                self.settings = updated
+        self.refresh_game_launch_mode()
+
     def open_new_campaign(self, parent=None):
-        targets = discover_launch_targets(self.game_locations())
+        self.open_game_launch(parent)
+
+    def open_game_launch(self, parent=None, *, direct=False):
+        targets = discover_launch_targets(self.game_locations(), require_profile=not direct)
         if not targets:
             QMessageBox.information(
-                parent or self, "没有找到支持方案启动的游戏",
+                parent or self, "没有找到游戏" if direct else "没有找到支持方案启动的游戏",
+                "请在「工具 → 扫描路径」确认游戏位置，再扫描 DD1。" if direct else
                 "请在「工具 → 扫描路径」确认游戏位置，再扫描支持 Mod 清单启动的 DD1。",
             )
             return
         dialog = CampaignDialog(
             self.data_dir, targets, self.profile.name, self.resolved, self.mods, parent or self,
             rules=self.profile.rules, launch_preferences=self.settings.campaign_launch_options,
-            steam_roots=self.settings.steam_paths,
+            steam_roots=self.settings.steam_paths, direct=direct,
         )
         started = dialog.process if dialog.exec() == QDialog.DialogCode.Accepted else None
         preference = dialog.launch_preference
         dialog.deleteLater()
         if started is not None:
             self._launched_game = started
-            message = "已启动游戏 · 请在主菜单选择空档位或刚建的新档。"
+            message = "已启动游戏。" if direct else "已启动游戏 · 请在主菜单选择空档位或刚建的新档。"
             if preference:
                 path, options = preference
                 if self.settings.campaign_launch_options.get(path) != options:
@@ -2808,8 +2944,10 @@ class MainWindow(QMainWindow):
                 return
             parent = dialog.destination.currentData()
             settings = self.local_scan_settings(parent)
-            folder = run_operation(self, "正在复制并校验工坊文件…", lambda: copy_workshop_to_local(mod, parent),
-                                   title="工坊 Mod 转为本地")
+            folder = run_operation(
+                self, "正在复制并校验工坊文件…", lambda: copy_workshop_to_local(mod, parent),
+                operations=self.operations, name="mods.copy_workshop", title="工坊 Mod 转为本地",
+            )
             local = self.record_local_mod(folder, settings)
             notice = f"已将「{mod.name}」复制到本地。"
             if identity and dialog.replace_plan.isChecked():
@@ -2957,6 +3095,7 @@ class MainWindow(QMainWindow):
         self.worker = ScanWorker(
             copy.deepcopy(self.settings),
             self.data_dir / "scan-cache.sqlite3",
+            operations=self.operations,
             refresh=refresh,
             parent=self,
         )
@@ -2992,7 +3131,7 @@ class MainWindow(QMainWindow):
         self.detail_art.clear_cache()
         self.library_list.itemDelegate().thumbnails.clear()
         self.profile_list.itemDelegate().thumbnails.clear()
-        self.render_lists()
+        self.render_lists(operation=self.worker.operation if self.worker else None)
         if not self.library_list.selectedItems() and not self.profile_list.selectedItems():
             first = self.profile_list if self.profile_list.count() else self.library_list
             for index in range(first.count()):
@@ -3056,8 +3195,14 @@ class MainWindow(QMainWindow):
     def error(self, title, text):
         QMessageBox.critical(self, title, text)
 
+    def show_update_settings(self):
+        if self.updates:
+            self.updates.show_settings()
+
     def closeEvent(self, event):
         if not self._close_pending and not self.maybe_save():
+            if self.updates:
+                self.updates.cancel_restart()
             event.ignore()
             return
         self._file_timer.stop()
@@ -3077,10 +3222,19 @@ class MainWindow(QMainWindow):
             self.settings.save(self.data_dir)
         except OSError as exc:
             self.error("设置保存失败", str(exc))
+            if self.updates:
+                self.updates.cancel_restart()
             event.ignore()
             self._close_pending = False
             self.setEnabled(True)
             return
+        if self.updates and not self.updates.launch_on_close():
+            self._close_pending = False
+            self.setEnabled(True)
+            event.ignore()
+            return
+        if self.updates and self.updates.dialog:
+            self.updates.dialog.close()
         if self.assistant:
             self.assistant.job.stop()
             self.assistant.hide()

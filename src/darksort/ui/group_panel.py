@@ -257,7 +257,7 @@ class GroupShelf(QWidget):
         child = QTreeWidgetItem(item, [f"{number:02d}  {row.name}"])
         child.setData(0, ROLE, row)
         title = f"{row.name}\n{row.entry.name}" if row.name != row.entry.name else row.name
-        child.setToolTip(0, f"{title}\n{row.status}\n按住拖动调整组内顺序")
+        child.setToolTip(0, f"{title}\n{row.status}\n单项可拖动调序，Ctrl 或 Shift 多选后可一起拖入计划。")
         child.setFlags(child.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
         theme = current_theme()
         color = {"profile": theme.accent, "library": theme.dim}.get(row.target.side, problem_color("error", theme))
