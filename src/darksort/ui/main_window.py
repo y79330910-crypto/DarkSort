@@ -194,6 +194,7 @@ class MainWindow(QMainWindow):
         self.undo_stack = QUndoStack(self)
         self.undo_stack.setUndoLimit(100)
         self.rule_dialog: RuleDialog | None = None
+        self.hero_archive = None
         self.mods: list[Mod] = []
         self.classifications: dict[str, Classification] = {}
         self.resolved: list[ResolvedEntry] = []
@@ -427,6 +428,8 @@ class MainWindow(QMainWindow):
         self.update_dirty()
         if self.assistant:
             self.assistant.update_controls()
+        if self.hero_archive is not None:
+            self.refresh_hero_archive()
 
     def search_bar(self, side):
         return self.library_search if side == "library" else self.profile_search
@@ -2990,6 +2993,36 @@ class MainWindow(QMainWindow):
             game_paths.append(Path(self.settings.game_path))
         return game_paths
 
+    def open_hero_archive(self):
+        from darksort.ui.hero_archive import HeroArchiveWindow
+
+        if self.hero_archive is None:
+            self.hero_archive = HeroArchiveWindow(self)
+            self.hero_archive.finished.connect(self.hero_archive_closed)
+            self.refresh_hero_archive()
+        self.hero_archive.show()
+        self.hero_archive.raise_()
+        self.hero_archive.activateWindow()
+        if self.discovery is None and self.worker is None:
+            QTimer.singleShot(120, self.scan_for_hero_archive)
+
+    def scan_for_hero_archive(self):
+        if self.hero_archive is not None and self.discovery is None and self.worker is None:
+            self.start_scan()
+
+    def hero_archive_closed(self):
+        self.hero_archive = None
+
+    def refresh_hero_archive(self):
+        if self.discovery is None:
+            self.hero_archive.waiting_for_scan()
+            return
+        names = {mod.key: self.display_name(mod.reference, mod.name) for mod in self.mods}
+        game = next((path for path in self.game_locations() if (path / "heroes").is_dir()), None)
+        self.hero_archive.set_sources(
+            game, tuple(self.mods), tuple(self.resolved), names, self.profile.name, id(self.scan_result),
+        )
+
     def refresh_game_launch_mode(self):
         mode = self.settings.game_launch_mode
         for value, action in self.game_launch_actions.items():
@@ -3652,6 +3685,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("扫描结束。", 3000)
         worker = self.worker
         self.worker = None
+        if self.hero_archive is not None and self.discovery is None:
+            self.hero_archive.waiting_for_scan(finished=True)
         if worker:
             worker.deleteLater()
         if self._close_pending:
@@ -3731,5 +3766,7 @@ class MainWindow(QMainWindow):
             self.assistant.hide()
         if self.rule_dialog is not None:
             self.rule_dialog.reject()
+        if self.hero_archive is not None:
+            self.hero_archive.close()
         self.mod_text_batch.shutdown()
         event.accept()

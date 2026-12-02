@@ -194,6 +194,7 @@ def create_menus(window):
     tools.addAction("新建空模组…", window.create_empty_mod)
     tools.addAction("工坊 Mod 转为本地…", window.convert_workshop_mod)
     tools.addAction("游戏文件替换…", window.open_file_replacements)
+    tools.addAction("英雄档案馆…", window.open_hero_archive)
     window.refresh_button = tools.addAction("强制刷新", lambda: window.start_scan(refresh=True))
     tools.addAction("用户规则…", window.edit_rules)
     tools.addSeparator()
