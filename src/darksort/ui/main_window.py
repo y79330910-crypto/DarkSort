@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from darksort import __version__
 from darksort.adapters.campaigns import discover_launch_targets
-from darksort.adapters.saves import entries_from_slot, require_game_stopped
+from darksort.adapters.saves import SaveBackups, entries_from_slot, require_game_stopped
 from darksort.ai_client import AIError, AIProvider, AISettingsStore
 from darksort.ai_tasks import preview_ai_order, sort_payload
 from darksort.assistant_tools import assistant_specs
@@ -40,16 +41,25 @@ from darksort.diagnostics import file_problems, installation_problems
 from darksort.file_replacements import FilePackStore, ModOrigin
 from darksort.history import ProfileHistory
 from darksort.local_mods import copy_workshop_to_local, create_blank, local_installation, mod_parent
-from darksort.locks import entry_units, expand_selection, lock_starts, nudge_units, snap_boundary
+from darksort.locks import (
+    entry_units,
+    expand_selection,
+    lock_starts,
+    nudge_units,
+    protect_ranges,
+    snap_boundary,
+)
 from darksort.mod_groups import (
     check_complete_locks,
     enable_group,
-    groups_for_disabled_locks,
     insert_group_block,
+    library_locks_after_removal,
+    lock_group_entry_ids,
     members_in_plan,
 )
 from darksort.mod_text_batch import MOD_TEXT_FIELDS
 from darksort.models import (
+    LibraryLock,
     Mod,
     ModGroup,
     Profile,
@@ -69,6 +79,7 @@ from darksort.profiles import (
     profile_dict,
     read_profile_file,
     resolve_entries,
+    resolve_library_locks,
 )
 from darksort.relations import RelatedMod, related_mods
 from darksort.rule_targets import target_labels
@@ -127,7 +138,7 @@ class RelationOrigin:
 
 
 class ProfileEdit(QUndoCommand):
-    def __init__(self, title, before: Profile, after: Profile, apply):
+    def __init__(self, title, before, after, apply):
         super().__init__(title)
         self.before = before
         self.after = after
@@ -260,10 +271,23 @@ class MainWindow(QMainWindow):
         self.save_button.setEnabled(dirty)
         self.setWindowTitle(f"{'* ' if dirty else ''}DarkSort · {self.profile.name}")
 
-    def edit_profile(self, action: str, updated: Profile) -> bool:
-        if profile_dict(updated) == profile_dict(self.profile):
+    def edit_profile(self, action: str, updated: Profile, *, library_order=None) -> bool:
+        order_changed = library_order is not None and library_order != self.library_order
+        if not order_changed and profile_dict(updated) == profile_dict(self.profile):
             return False
-        self.undo_stack.push(ProfileEdit(action, self.profile, updated, self.render_draft))
+        if order_changed:
+            known = set(library_order)
+
+            def apply(state):
+                profile, order = state
+                # A scan may have appended more installations since this edit.
+                current = [*order, *(key for key in self.settings.library_order if key not in known)]
+                self.save_library_settings(library_order=current)
+                self.render_draft(profile)
+
+            self.undo_stack.push(ProfileEdit(action, (self.profile, self.library_order), (updated, library_order), apply))
+        else:
+            self.undo_stack.push(ProfileEdit(action, self.profile, updated, self.render_draft))
         return True
 
     def render_draft(self, profile: Profile):
@@ -284,7 +308,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "dock"):
             return
         lists = (self.library_list, self.profile_list)
+        for widget in lists:
+            widget.profile_id = self.profile.id
         scroll_values = [widget.verticalScrollBar().value() for widget in lists]
+        scroll_anchors = [widget.scroll_anchor() for widget in lists]
         library_selected = {item.data(ROLE)["value"] for item in self.library_list.selectedItems()}
         profile_selected = {
             item.data(ROLE)["entry_id"] for item in self.profile_list.selectedItems()
@@ -300,11 +327,13 @@ class MainWindow(QMainWindow):
         self.plan_units = entry_units(self.profile.entries, self.profile.locks)
         self.active_locks = lock_starts(self.profile.entries, self.profile.locks)
         self.lock_by_entry = {member: lock for lock in self.profile.locks for member in lock.members}
-        self.profile_list.units = self.plan_units if self.active_locks else []
+        self.update_plan_move_units()
         self.refresh_plan_problems(operation=operation)
         used = {entry.mod.key for entry in self.resolved if entry.mod}
         order = self.library_search.order
-        if order == "category":
+        if order == "manual":
+            mods = self.mods
+        elif order == "category":
             mods = sorted(self.mods, key=lambda mod: (
                 self.classifications[mod.key].label, self.display_name(mod.reference, mod.name).casefold(),
             ))
@@ -314,6 +343,17 @@ class MainWindow(QMainWindow):
         available = [mod for mod in mods if mod.key not in used and mod.key not in self.file_tool_keys]
         self.available_keys = {mod.key for mod in available}
         self.group_rows = self.mod_group_rows()
+        self.index_available_locks()
+        self.library_order = self.complete_library_order() if order == "manual" else self.settings.library_order
+        self.library_list.manual_order = order == "manual"
+        if self.library_list.manual_order:
+            self.library_keys, self.library_list.units = self.project_library_order()
+            available = [self.mods_by_key[key] for key in self.library_keys]
+        else:
+            self.library_keys = [mod.key for mod in available]
+            self.library_list.units = []
+        self.library_list.total_entries = len(available)
+        self.library_positions = {key: index for index, key in enumerate(self.library_keys)}
         self.group_entries = {
             row.target.identity: (ResolvedEntry(row.entry, None, row.status), group.title)
             for group, members in self.group_rows for row in members if row.target.side == "group"
@@ -362,29 +402,19 @@ class MainWindow(QMainWindow):
                 )
             self.profile_list.clear()
             visible = self.render_profile_rows(profile_selected)
-            for widget, value in zip(lists, scroll_values, strict=True):
-                widget.verticalScrollBar().setValue(value)
-        missing = sum(entry.mod is None for entry in self.resolved)
+            for widget, value, anchor in zip(lists, scroll_values, scroll_anchors, strict=True):
+                widget.restore_scroll(value, anchor)
         for side, badge, total in (
             ("library", self.library_count, len(available)), ("profile", self.plan_count, len(self.resolved)),
         ):
             normal = len(self.matching_targets[side])
             badge.setText(f"{normal}/{total}" if normal != total else str(total))
-            bar = self.search_bar(side)
-            if self._temporary_target and self._temporary_target.side == side:
-                label_text = "临时显示"
-            elif side == "profile" and self.problem_filter:
-                label_text = "正在看红色问题" if self.problem_filter == "error" else "正在看黄色警告"
-            elif side == "profile" and bar.filtering:
-                label_text = "暂停调序"
-            elif side == "profile" and visible != total:
-                label_text = "有折叠"
-            elif side == "profile" and missing:
-                label_text = f"{missing} 待匹配"
-            else:
-                label_text = ""
-            bar.summary.setText(label_text)
-        self.profile_list.reorder_blocked = self.plan_is_filtered() or visible != len(self.resolved)
+        showing_temp = self._temporary_target and self._temporary_target.side == "library"
+        self.library_search.summary.setText(
+            "临时显示" if showing_temp else "手动排序" if self.library_list.manual_order else ""
+        )
+        self.update_plan_summary(visible)
+        self.profile_list.reorder_blocked = self.plan_is_filtered()
         self.utility.set_groups(self.profile.id, self.group_rows, self.groups_by_index(), self.active_locks)
         self.refresh_search_hits("library")
         self.refresh_search_hits("profile")
@@ -451,12 +481,75 @@ class MainWindow(QMainWindow):
         )
 
     def search_filters_changed(self, side):
+        if side == "library" and self.library_search.order != self.settings.library_sort:
+            order = self.library_search.order
+            keys = self.complete_library_order() if order == "manual" else self.settings.library_order
+            self.save_library_settings(library_sort=order, library_order=keys)
         if self._temporary_target and self._temporary_target.side == side:
             self._temporary_target = None
         if side == "profile" and self.problem_filter:
             self.problem_filter = ""
             self.utility.conflict_panel.inspect()
         self.render_lists()
+
+    def complete_library_order(self):
+        remembered = self.settings.library_order
+        known = set(remembered)
+        new = sorted((mod for mod in self.mods if mod.key not in known),
+                     key=lambda mod: (self.display_name(mod.reference, mod.name).casefold(), mod.key))
+        return list(dict.fromkeys([*remembered, *(mod.key for mod in new)]))
+
+    def save_library_settings(self, **changes):
+        updated = replace(self.settings, **changes)
+        if updated == self.settings:
+            return
+        self.settings = updated
+        try:
+            updated.save(self.data_dir)
+        except (OSError, ValueError) as exc:
+            self.error("无法保存可用 Mod 排序", str(exc))
+
+    def project_library_order(self):
+        order, units, seen = [], [], set()
+        for key in self.library_order:
+            if key not in self.available_keys or key in seen:
+                continue
+            block = (key,)
+            locks = self.available_locks.get(key, ())
+            if len(locks) == 1:
+                related = self.available_lock_keys[locks[0].id]
+                if all(len(self.available_locks[member]) == 1 for member in related):
+                    block = related
+            units.append(range(len(order), len(order) + len(block)))
+            order.extend(block)
+            seen.update(block)
+        return order, units
+
+    def index_available_locks(self):
+        self.available_locks = defaultdict(list)
+        self.available_lock_keys = {}
+        self.library_lock_entry_ids = {}
+        self.pending_lock_members = {}
+        resolved = resolve_library_locks(self.profile.library_locks, self.mods)
+        for lock in self.profile.library_locks:
+            keys = []
+            for row in resolved[lock.id]:
+                if row.mod is None:
+                    self.pending_lock_members[f"{lock.id}:{row.entry.id}"] = (lock, row)
+                elif row.mod.key in self.available_keys:
+                    keys.append(row.mod.key)
+                    self.library_lock_entry_ids[row.mod.key] = row.entry.id
+            self.available_lock_keys[lock.id] = tuple(dict.fromkeys(keys))
+            for key in self.available_lock_keys[lock.id]:
+                self.available_locks[key].append(lock)
+        independent_keys = set(self.available_locks)
+        for group, members in self.group_rows:
+            if group.locked:
+                keys = tuple(dict.fromkeys(row.target.identity for row in members
+                                           if row.target.side == "library" and row.target.identity not in independent_keys))
+                self.available_lock_keys[group.id] = keys
+                for key in keys:
+                    self.available_locks[key].append(group)
 
     def refresh_search_hits(self, side):
         bar = self.search_bar(side)
@@ -492,12 +585,27 @@ class MainWindow(QMainWindow):
             self.navigate(dialog.target)
 
     def update_selection_totals(self):
-        self.library_selection.setText(f"{len(self.library_list.selectedItems())} 已选")
+        selected = set(self.selected_library_keys())
+        linked = set()
+        for key in selected:
+            groups = self.available_locks.get(key, ())
+            if len(groups) == 1:
+                linked.update(self.available_lock_keys[groups[0].id])
+        self.library_selection.setText(f"{len(selected | linked)} 已选")
+        self.library_add_button.setEnabled(bool(selected))
         indices = self.selected_profile_indices()
         expanded = expand_selection(self.plan_units, indices) if self.active_locks else indices
         self.profile_selection.setText(f"{len(expanded)} 已选")
-        self.profile_list.lock_selection = set(expanded).difference(indices)
-        self.profile_list.viewport().update()
+        has_selection = bool(indices)
+        self.plan_remove_button.setEnabled(has_selection)
+        self.locate_button.setEnabled(len(indices) == 1)
+        for control in self.plan_move_buttons:
+            control.setEnabled(has_selection and not self.profile_list.reorder_blocked)
+        for view, selection in ((self.library_list, linked - selected),
+                                (self.profile_list, set(expanded).difference(indices))):
+            if view.lock_selection != selection:
+                view.lock_selection = selection
+                view.viewport().update()
 
     def mod_tags(self, mod: Mod) -> tuple[str, ...]:
         tags = self.tags.tags.get(mod.reference, ()) if self.tags else ()
@@ -522,6 +630,29 @@ class MainWindow(QMainWindow):
             for index, end in zip(starts, starts[1:] + [len(self.profile.entries)])
         }
 
+    def update_plan_move_units(self):
+        collapsed_ranges = [
+            range(start, end) for start, (group, end) in self.groups_by_index().items()
+            if group.anchor in self.collapsed_groups
+        ]
+        self.plan_move_units = protect_ranges(self.plan_units, collapsed_ranges)
+        self.profile_list.units = self.plan_move_units if self.active_locks or collapsed_ranges else []
+
+    def update_plan_summary(self, visible):
+        if self._temporary_target and self._temporary_target.side == "profile":
+            text = "临时显示"
+        elif self.problem_filter:
+            text = "正在看红色问题" if self.problem_filter == "error" else "正在看黄色警告"
+        elif self.profile_search.filtering:
+            text = "暂停调序"
+        elif visible != len(self.resolved):
+            text = "有折叠"
+        else:
+            missing = sum(row.mod is None for row in self.resolved)
+            text = f"{missing} 待匹配" if missing else ""
+        self.profile_search.summary.setText(text)
+        self.profile_search.summary.setToolTip("清除筛选后可调整计划顺序" if self.plan_is_filtered() else "")
+
     def render_profile_rows(self, selected):
         filtering = self.plan_is_filtered()
         matches = [
@@ -545,6 +676,7 @@ class MainWindow(QMainWindow):
                     item.setData(ROLE, {
                         "group": group.anchor, "name": item.text(),
                         "value": index, "collapsed": collapsed,
+                        "collapsed_end": end if collapsed else index,
                         "group_color": group_color,
                     })
                     item.setToolTip("点击展开或折叠分组")
@@ -583,6 +715,7 @@ class MainWindow(QMainWindow):
         classification = self.classifications[mod.key]
         name = self.display_name(mod.reference, mod.name)
         groups = self.group_marks[mod.reference]
+        available_locks = self.available_locks.get(mod.key, ()) if widget.side == "library" else ()
         item = QListWidgetItem(name)
         item.setData(
             ROLE,
@@ -592,6 +725,7 @@ class MainWindow(QMainWindow):
                 "category": classification.category.value if classification.category else "",
                 "classification": classification.label,
                 "value": value,
+                "position": self.library_positions[mod.key] if widget.side == "library" else value,
                 "entry_id": entry_id,
                 "reference": reference or mod.reference,
                 "number": number,
@@ -601,7 +735,8 @@ class MainWindow(QMainWindow):
                 "problem": self.problem_levels.get(entry_id),
                 "mark_color": self.settings.mod_colors.get(mod.reference),
                 "group_colors": tuple(color for _, color in groups),
-                "lock": self.lock_by_entry.get(entry_id),
+                "lock": available_locks[0] if len(available_locks) == 1 else self.lock_by_entry.get(entry_id),
+                "available_locked": bool(available_locks),
                 "temporary": temporary,
             },
         )
@@ -612,6 +747,8 @@ class MainWindow(QMainWindow):
             tooltip += "\n分组 · " + "、".join(title for title, _ in groups)
         if lock := self.lock_by_entry.get(entry_id):
             tooltip += f"\n联锁 · {lock.title} · {len(lock.members)} 项"
+        for group in available_locks:
+            tooltip += f"\n未启用联锁 · {group.title} · {len(group.members)} 项"
         item.setToolTip(tooltip)
         widget.addItem(item)
         item.setSelected(selected)
@@ -1288,8 +1425,11 @@ class MainWindow(QMainWindow):
         positions = {member.id: index for index, member in enumerate(group.members)}
         if member_id not in positions or target_id not in positions:
             return
-        ordered = move_entries(list(group.members), [positions[member_id]], positions[target_id] + int(below))
-        self.save_mod_group(replace(group, members=tuple(ordered)), action="调整组员顺序")
+        ordered = tuple(move_entries(list(group.members), [positions[member_id]],
+                                     positions[target_id] + int(below)))
+        if ordered != group.members and self.save_mod_group(replace(group, members=ordered), action="调整组员顺序"):
+            self.utility.group_shelf.tree.land_on(identity, member_id)
+            self.statusBar().showMessage(f"已调整「{group.title}」中的组员顺序。", 3500)
 
     def export_group_template(self, identity):
         group = self.find_mod_group(identity)
@@ -1337,7 +1477,7 @@ class MainWindow(QMainWindow):
         updated = replace(group, members=tuple(replacement if entry.id == member.id else entry for entry in group.members))
         still_used = any(entry.reference == member.reference for entry in self.profile.entries) or any(
             entry.reference == member.reference
-            for other in self.profile.mod_groups for entry in other.members
+            for other in (*self.profile.mod_groups, *self.profile.library_locks) for entry in other.members
             if (other.id, entry.id) != (identity, member_id)
         )
         rules = self.profile.rules if still_used else self.retarget_rules(
@@ -1421,10 +1561,19 @@ class MainWindow(QMainWindow):
 
     def add_group_members(self, identity, members):
         group = self.find_mod_group(identity)
-        if group and self.save_mod_group(
-            replace(group, members=self.unique_group_members((*group.members, *members))), action="加入分组"
-        ):
-            self.show_utility_page(self.utility.groups_page)
+        if not group:
+            return
+        updated = self.unique_group_members((*group.members, *members))
+        if updated == group.members:
+            message = f"所选 Mod 已在「{group.title}」。"
+        elif self.save_mod_group(replace(group, members=updated), action="加入分组"):
+            previous = {member.reference for member in group.members}
+            added = sum(member.reference not in previous for member in updated)
+            message = f"已将 {added} 项加入「{group.title}」。" if added else f"已更新「{group.title}」。"
+        else:
+            return
+        self.statusBar().showMessage(message, 3500)
+        self.show_utility_page(self.utility.groups_page)
 
     def open_detail_group_menu(self):
         if not self._detail_target:
@@ -1438,11 +1587,49 @@ class MainWindow(QMainWindow):
         menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
 
     def remove_group_member(self, identity, member_id):
-        group = self.find_mod_group(identity)
-        if group:
-            members = tuple(member for member in group.members if member.id != member_id)
-            self.save_mod_group(replace(group, members=members, locked=group.locked and len(members) >= 2),
-                                action="移出分组")
+        self.remove_group_members(((identity, member_id),))
+
+    def remove_group_members(self, selections):
+        selected = set(selections)
+        groups = []
+        for group in self.profile.mod_groups:
+            members = tuple(member for member in group.members if (group.id, member.id) not in selected)
+            groups.append(replace(group, members=members, locked=group.locked and len(members) >= 2))
+        self.edit_profile("移出分组", replace(self.profile, mod_groups=groups))
+
+    def move_mod_group(self, identity, target_id, below):
+        groups = self.profile.mod_groups
+        positions = {group.id: index for index, group in enumerate(groups)}
+        if identity in positions and target_id in positions:
+            updated = move_entries(groups, [positions[identity]], positions[target_id] + int(below))
+            if self.edit_profile("调整工作区分组顺序", replace(self.profile, mod_groups=updated)):
+                title = groups[positions[identity]].title
+                self.utility.group_shelf.tree.land_on(identity)
+                self.statusBar().showMessage(f"已调整「{title}」的分组顺序。", 3500)
+
+    def drop_mods_into_group(self, payload, identity):
+        if not isinstance(payload, dict) or payload.get("profile_id", self.profile.id) != self.profile.id:
+            return
+        values = payload.get("values", [])
+        if not isinstance(values, list):
+            return
+        if payload.get("side") == "profile":
+            positions = self.dragged_plan_indices(payload)
+            members = [self.profile.entries[index] for index in positions]
+        elif payload.get("side") == "library":
+            members = [ProfileEntry.from_mod(self.mods_by_key[key], pinned=True)
+                       for key in values if isinstance(key, str) and key in self.mods_by_key]
+        else:
+            return
+        members = self.unique_group_members(members)
+        if members:
+            if identity:
+                previous = self.find_mod_group(identity)
+                self.add_group_members(identity, members)
+                if self.find_mod_group(identity) is not previous:
+                    self.utility.group_shelf.tree.land_on(identity)
+            else:
+                self.edit_mod_group(members=members)
 
     def delete_mod_group(self, identity):
         group = self.find_mod_group(identity)
@@ -1463,12 +1650,20 @@ class MainWindow(QMainWindow):
         ))
 
     def prepare_mod_group_activation(self, profile, group, boundary=None):
-        members = resolve_entries(list(group.members), self.mods)
-        if any(row.mod and row.mod.key in self.file_tool_keys for row in members):
-            raise ValueError("分组包含已转入「游戏文件替换」的 Mod。请先在工具中将它移回普通列表。")
+        if isinstance(group, LibraryLock):
+            members = resolve_library_locks([group], self.mods)[group.id]
+            missing = [row.entry.name for row in members if not row.mod or row.mod.key in self.file_tool_keys]
+            if missing:
+                raise ValueError(f"联锁「{group.title}」需要匹配全部成员，以下 Mod 当前不可用：{'、'.join(missing)}。")
+            members = [replace(row, entry=replace(row.entry, path=row.mod.path)) for row in members]
+            group = replace(group, members=tuple(row.entry for row in members))
+        else:
+            members = resolve_entries(list(group.members), self.mods)
+            if any(row.mod and row.mod.key in self.file_tool_keys for row in members):
+                raise ValueError("分组包含已转入「游戏文件替换」的 Mod。请先在工具中将它移回普通列表。")
         return enable_group(profile, group, members, boundary)
 
-    def apply_mod_group(self, identity, side, boundary=None):
+    def apply_mod_group(self, identity, side, boundary=None, *, locate=False):
         group = self.find_mod_group(identity)
         if not group:
             return
@@ -1476,6 +1671,8 @@ class MainWindow(QMainWindow):
             if side == "profile":
                 if boundary is not None and not self.can_reorder_manually():
                     return
+                if boundary is not None:
+                    boundary = snap_boundary(self.plan_move_units, boundary)
                 updated, skipped = self.prepare_mod_group_activation(self.profile, group, boundary)
                 if boundary is None:
                     added = self.apply_activation("整组加入计划", updated)
@@ -1493,7 +1690,9 @@ class MainWindow(QMainWindow):
                 members = members_in_plan(group, self.profile.entries)
                 check_complete_locks(self.profile, members.values())
                 if not self.remove_indices([self.plan_positions[entry.id] for entry in members.values()],
-                                           action="整组移出计划"):
+                                           action="整组移出计划", locate=locate, library_boundary=boundary):
+                    return
+                if locate:
                     return
                 message = f"「{group.title}」已移出计划 · {len(members)} 项。"
             else:
@@ -1510,7 +1709,25 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("筛选时会展开匹配分组。", 3500)
                 return
             self.collapsed_groups.symmetric_difference_update({anchor})
-            self.render_lists()
+            view = self.profile_list
+            scroll = view.verticalScrollBar().value()
+            scroll_anchor = view.scroll_anchor()
+            current = view.currentItem()
+            current_id = view.row_identity(current) if current else anchor
+            selected = {selected_item.data(ROLE)["entry_id"] for selected_item in view.selectedItems()}
+            self.update_plan_move_units()
+            with QSignalBlocker(view):
+                view.clear()
+                visible = self.render_profile_rows(selected)
+                for index in range(view.count()):
+                    candidate = view.item(index)
+                    if view.row_identity(candidate) == current_id:
+                        view.setCurrentItem(candidate, QItemSelectionModel.SelectionFlag.NoUpdate)
+                        break
+                view.restore_scroll(scroll, scroll_anchor)
+            self.update_plan_summary(visible)
+            self.refresh_detail()
+            self.update_selection_totals()
         else:
             self.show_selected_detail("profile", item)
             if self.problem_filter and data.get("problem"):
@@ -1619,12 +1836,21 @@ class MainWindow(QMainWindow):
             commands.update(self.plan_menu_commands(location.identity, indices))
         elif mods:
             keys = [mod.key for mod in mods]
+            linked = {group.id: group for key in keys for group in self.available_locks.get(key, ())}
             commands["add"] = MenuCommand(lambda: self.add_keys(keys))
             commands["add_lock"] = MenuCommand(
-                lambda: self.add_keys(keys, arrangement="lock"), enabled=len(keys) > 1, glyph="link",
+                lambda: self.add_keys(keys, arrangement="lock"), enabled=len(keys) > 1 and not linked, glyph="link",
             )
+            if len(keys) > 1 and not linked:
+                commands["lock"] = MenuCommand(lambda: self.lock_available(keys), glyph="link")
+            if len(linked) == 1:
+                identity = next(iter(linked))
+                commands["unlock"] = MenuCommand(lambda: self.unlock_available(identity))
+            elif linked:
+                commands["unlock"] = MenuCommand(submenu=lambda menu: self.fill_available_unlock_menu(menu, linked))
             commands["add_heading"] = MenuCommand(lambda: self.add_keys(keys, arrangement="heading"))
-            if clicked_mod and (any(row.mod is None for row in self.resolved) or self.group_entries):
+            if clicked_mod and (any(row.mod is None for row in self.resolved) or self.group_entries
+                                or self.pending_lock_members):
                 commands["match_pending"] = MenuCommand(lambda: self.match_pending_to_mod(clicked_mod))
 
         identifier = self.workshop_identifier(clicked_mod, clicked_row.entry if clicked_row else None)
@@ -1675,6 +1901,10 @@ class MainWindow(QMainWindow):
             "relink": MenuCommand(lambda: self.relink_plan_entry(entry_id)),
             "remove": MenuCommand(lambda: self.remove_indices(indices)),
         }
+        references = {self.profile.entries[index].reference
+                      for index in expand_selection(self.plan_units, indices)}
+        if any(member.reference in references for group in self.profile.mod_groups for member in group.members):
+            commands["remove_with_groups"] = MenuCommand(lambda: self.remove_indices(indices, clear_groups=True))
         if entry_id in self.problem_levels:
             commands["problem"] = MenuCommand(lambda: self.inspect_problem(entry_id))
         return commands
@@ -1695,15 +1925,21 @@ class MainWindow(QMainWindow):
         ])
 
     def add_keys(self, keys, target=None, *, arrangement=""):
+        keys = tuple(keys)
         entries = self.new_entries(keys)
         if not entries:
             return
-        target = len(self.profile.entries) if target is None else snap_boundary(self.plan_units, target)
+        from_drop = target is not None
+        previous_lock_count = len(self.profile.locks)
+        target = len(self.profile.entries) if target is None else snap_boundary(self.plan_move_units, target)
         current = self.profile.entries
         updated = replace(self.profile, entries=current[:target] + entries + current[target:])
         action = "加入 Mod"
         anchor = entries[0]
         if arrangement == "lock":
+            if any(self.available_locks.get(key) for key in keys if isinstance(key, str)):
+                self.statusBar().showMessage("这些 Mod 已有联锁，可直接加入计划。", 4500)
+                return
             if len(entries) < 2:
                 self.statusBar().showMessage("选中至少两个可用 Mod 后可一起联锁。", 4500)
                 return
@@ -1720,22 +1956,69 @@ class MainWindow(QMainWindow):
             updated.groups = [*updated.groups, ProfileGroup(anchor.id, title.strip())]
             action = "加入计划并设标题"
         try:
-            added = self.apply_activation(action, updated)
+            updated, added = self.prepare_activation(updated)
+            if arrangement == "heading":
+                head = next((item.members[0] for item in updated.locks if anchor.id in item.members), anchor.id)
+                updated.groups[-1] = replace(updated.groups[-1], anchor=head)
+            changed = self.edit_profile(action, updated)
         except ValueError as exc:
             self.statusBar().showMessage(str(exc), 6500)
             return
+        if changed and from_drop and anchor.id in self.plan_positions:
+            self.profile_list.land_at(self.plan_positions[anchor.id])
         if arrangement == "lock":
             self.profile_list.flash_lock(anchor.id)
         if arrangement or added:
             self.statusBar().showMessage(f"已{action}。{self.requirement_notice(added) if added else ''}", 5500)
+        elif len(self.profile.locks) > previous_lock_count:
+            self.statusBar().showMessage("已整组加入联锁 Mod。", 4500)
+        elif changed:
+            self.statusBar().showMessage(f"已将 {len(entries)} 项加入计划。", 3500)
 
     def prepare_activation(self, updated, *, roots=()):
+        roots = tuple(roots)
         previous = {entry.reference for entry in self.profile.entries}
-        added_refs = (entry.reference for entry in updated.entries if entry.reference not in previous)
-        updated, added = enable_requirements(updated, (*roots, *added_refs), self.mods, self.file_tool_keys)
-        if len(updated.entries) > MAX_ENTRIES:
-            raise ValueError(f"计划最多 {MAX_ENTRIES} 项。")
-        return updated, added
+        existing_ids = {entry.id for entry in self.profile.entries}
+        added = []
+        while True:
+            updated = self.enable_available_locks(updated, existing_ids)
+            added_refs = (entry.reference for entry in updated.entries if entry.reference not in previous)
+            updated, required = enable_requirements(updated, (*roots, *added_refs), self.mods, self.file_tool_keys)
+            if len(updated.entries) > MAX_ENTRIES:
+                raise ValueError(f"计划最多 {MAX_ENTRIES} 项。")
+            if not required or not self.available_locks:
+                return updated, added + required
+            added.extend(required)
+
+    def enable_available_locks(self, updated, existing_ids):
+        if not self.available_locks:
+            return updated
+        locked = {identity for lock in updated.locks for identity in lock.members}
+        dormant = {lock.id for lock in updated.library_locks}
+        added = [entry for entry in updated.entries if entry.id not in existing_ids]
+        groups = {}
+        for row in resolve_entries(added, self.mods):
+            if row.mod is None:
+                continue
+            candidates = [
+                lock for lock in self.available_locks.get(row.mod.key, ())
+                if (lock.id in dormant if isinstance(lock, LibraryLock) else row.entry.id not in locked)
+            ]
+            if len(candidates) > 1:
+                raise ValueError(f"「{row.mod.name}」属于多个联锁，请先用右键解除冲突的联锁。")
+            if candidates:
+                groups[candidates[0].id] = candidates[0]
+        active_keys = {row.mod.key for row in self.resolved if row.mod}
+        independent = resolve_library_locks([group for group in groups.values() if isinstance(group, LibraryLock)],
+                                            self.mods)
+        for group in groups.values():
+            if isinstance(group, LibraryLock):
+                if any(row.mod and row.mod.key in active_keys for row in independent[group.id]):
+                    raise ValueError(f"「{group.title}」已有成员在计划中。请先停用该成员或解除可用联锁。")
+            elif any(entry.id in existing_ids for entry in members_in_plan(group, updated.entries).values()):
+                raise ValueError(f"「{group.title}」已有组员在计划中，请从工作区确认整组加入的位置。")
+            updated, _ = self.prepare_mod_group_activation(updated, group)
+        return updated
 
     def apply_activation(self, action, updated, *, roots=()):
         updated, added = self.prepare_activation(updated, roots=roots)
@@ -1750,11 +2033,17 @@ class MainWindow(QMainWindow):
 
     def new_entries(self, keys):
         used = {entry.mod.key for entry in self.resolved if entry.mod}
+        used_ids = set(self.plan_positions)
         entries = []
         for key in dict.fromkeys(key for key in keys if isinstance(key, str)):
             if key in self.mods_by_key and key not in used and key not in self.file_tool_keys:
-                entries.append(ProfileEntry.from_mod(self.mods_by_key[key]))
+                entry = ProfileEntry.from_mod(self.mods_by_key[key], pinned=key in self.available_locks)
+                identity = self.library_lock_entry_ids.get(key)
+                if identity and identity not in used_ids and len(self.available_locks[key]) == 1:
+                    entry = replace(entry, id=identity)
+                entries.append(entry)
                 used.add(key)
+                used_ids.add(entry.id)
         return entries
 
     def selected_profile_indices(self):
@@ -1763,33 +2052,63 @@ class MainWindow(QMainWindow):
     def remove_selected(self):
         self.remove_indices(self.selected_profile_indices())
 
-    def remove_indices(self, indices, *, action=None):
+    def removal_draft(self, indices, *, clear_groups=False, extra_references=()):
         indices = expand_selection(self.plan_units, indices)
-        if not indices:
-            return False
         entries = self.profile.entries
         removed = {entries[i].id for i in indices}
-        try:
-            check_removal(self.profile, removed)
-        except ValueError as exc:
-            self.statusBar().showMessage(str(exc), 6500)
-            return False
+        check_removal(self.profile, removed)
         locks = [lock for lock in self.profile.locks if not removed.isdisjoint(lock.members)]
+        library_locks = self.profile.library_locks
+        mod_groups = self.profile.mod_groups
         selected = set(indices)
         groups = []
         for index, (group, end) in self.groups_by_index().items():
             retained = next((i for i in range(index, end) if i not in selected), None)
             if retained is not None:
                 groups.append(ProfileGroup(entries[retained].id, group.title))
-        updated = replace(
+        if clear_groups:
+            references = {entries[index].reference for index in indices} | set(extra_references)
+            mod_groups = []
+            for group in self.profile.mod_groups:
+                members = tuple(member for member in group.members if member.reference not in references)
+                mod_groups.append(replace(group, members=members, locked=group.locked and len(members) >= 2))
+            library_locks = [
+                replace(lock, members=members) for lock in library_locks
+                if len(members := tuple(member for member in lock.members if member.reference not in references)) >= 2
+            ]
+        else:
+            library_locks = library_locks_after_removal(self.profile, locks, entries)
+        return replace(
             self.profile, groups=groups, entries=[entry for i, entry in enumerate(entries) if i not in selected],
             locks=[lock for lock in self.profile.locks if lock not in locks],
-            mod_groups=groups_for_disabled_locks(self.profile, locks, entries),
-        )
-        self.edit_profile(action or "移出计划", updated)
-        if locks:
-            self.show_utility_page(self.utility.groups_page)
-            self.statusBar().showMessage("联锁组已停用，可以从分组重新启用。", 4500)
+            mod_groups=mod_groups, library_locks=library_locks,
+        ), indices
+
+    def remove_indices(self, indices, *, action=None, locate=False, clear_groups=False, library_boundary=None):
+        if not indices:
+            return False
+        try:
+            updated, indices = self.removal_draft(indices, clear_groups=clear_groups)
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc), 6500)
+            return False
+        keys = list(dict.fromkeys(
+            self.resolved[index].mod.key for index in indices if self.resolved[index].mod
+        ))
+        locked = len(updated.locks) != len(self.profile.locks)
+        label = action or ("移出计划并清理分组引用" if clear_groups else "移出计划")
+        placements = [key for key in keys if key not in self.file_tool_keys]
+        order = self.reordered_library(placements, library_boundary) if (
+            placements and library_boundary is not None
+        ) else None
+        if not self.edit_profile(label, updated, library_order=order):
+            return False
+        if locate and keys:
+            self.navigate(ModLocation("library", keys[0]), select=True)
+            self.library_list.land_item(self.library_list.currentItem())
+            self.statusBar().showMessage(f"已移出 {len(indices)} 项，已在可用 Mod 中定位。", 5000)
+        elif locked and not clear_groups:
+            self.statusBar().showMessage("联锁已停用，可以从可用 Mod 列表整组重新启用。", 4500)
         return True
 
     def lock_selected(self, *, quick=False, indices=None):
@@ -1835,8 +2154,41 @@ class MainWindow(QMainWindow):
         ))
         self.profile_list.flash_lock(members[0])
         self.statusBar().showMessage(f"已联锁 {len(members)} 个 Mod。它们现在会一起移动。", 4500)
-        if not quick:
-            self.show_utility_page(self.utility.groups_page)
+
+    def lock_available(self, keys):
+        mods = [self.mods_by_key[key] for key in dict.fromkeys(keys) if key in self.available_keys]
+        if len(mods) < 2:
+            self.statusBar().showMessage("请选中至少两个可用 Mod。", 4500)
+            return
+        if any(self.available_locks.get(mod.key) for mod in mods):
+            self.statusBar().showMessage("选中项已有联锁，请先解除原有联锁。", 4500)
+            return
+        members = tuple(ProfileEntry.from_mod(mod, pinned=True) for mod in mods)
+        if len({member.reference for member in members}) != len(members):
+            self.statusBar().showMessage("同一个工坊 Mod 请选择一份安装。", 4500)
+            return
+        lock = LibraryLock(self.lock_title(members[0], len(members)), members)
+        updated = replace(self.profile, library_locks=[*self.profile.library_locks, lock])
+        try:
+            parse_profile(profile_dict(updated))
+        except (TypeError, ValueError) as exc:
+            self.error("无法保存可用联锁", str(exc))
+            return
+        if self.edit_profile("联锁可用 Mod", updated):
+            self.statusBar().showMessage(f"已在可用列表联锁 {len(members)} 项。加入任一组员可整组启用。", 5500)
+
+    def unlock_available(self, identity):
+        locks = [lock for lock in self.profile.library_locks if lock.id != identity]
+        if locks != self.profile.library_locks:
+            self.edit_profile("解除可用 Mod 联锁", replace(self.profile, library_locks=locks))
+            return
+        group = self.find_mod_group(identity)
+        if group and group.locked:
+            self.save_mod_group(replace(group, locked=False), action="解除可用 Mod 联锁")
+
+    def fill_available_unlock_menu(self, menu, groups):
+        for identity, group in groups.items():
+            menu.addAction(group.title, lambda _checked=False, key=identity: self.unlock_available(key))
 
     @staticmethod
     def lock_title(entry, count):
@@ -1854,7 +2206,7 @@ class MainWindow(QMainWindow):
         unlocked = {identity for lock in self.profile.locks if lock not in remaining for identity in lock.members}
         groups = [
             replace(group, locked=False) if group.locked and
-            all(member.id in unlocked for member in group.members) and
+            bool(matched := lock_group_entry_ids(group, self.profile.entries)) and matched <= unlocked and
             len({member.reference for member in group.members}) == len(group.members) else group
             for group in self.profile.mod_groups
         ]
@@ -1862,11 +2214,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("已解除联锁。每个 Mod 可以单独移动。", 4500)
 
     def handle_drop(self, side, payload, boundary):
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or payload.get("profile_id", self.profile.id) != self.profile.id:
             return
         if payload.get("side") == "group":
             if payload.get("profile_id") == self.profile.id and isinstance(payload.get("group_id"), str):
-                self.apply_mod_group(payload["group_id"], side, boundary if side == "profile" else None)
+                target = boundary if side == "profile" or self.library_list.manual_order else None
+                self.apply_mod_group(payload["group_id"], side, target,
+                                     locate=side == "library")
             return
         if payload.get("side") == "group-member":
             if payload.get("profile_id") == self.profile.id:
@@ -1880,20 +2234,68 @@ class MainWindow(QMainWindow):
         if not isinstance(payload.get("values"), list):
             return
         values = payload["values"]
-        if side == "library" and payload.get("side") == "profile":
-            self.remove_indices([i for i in values if isinstance(i, int)])
+        if side == "library":
+            if payload.get("side") == "profile":
+                target = boundary if self.library_list.manual_order else None
+                self.remove_indices(self.dragged_plan_indices(payload), locate=True, library_boundary=target)
+            elif payload.get("side") == "library" and self.library_list.manual_order:
+                self.move_library_entries(values, boundary)
         elif side == "profile":
             if not self.can_reorder_manually():
                 return
             if payload.get("side") == "library":
                 self.add_keys(values, target=boundary)
             elif payload.get("side") == "profile":
-                self.move_plan_entries([i for i in values if isinstance(i, int)], boundary)
+                self.move_plan_entries(self.dragged_plan_indices(payload), boundary)
+
+    def reordered_library(self, keys, boundary):
+        order = self.library_keys
+        if not 0 <= boundary <= len(order):
+            return self.library_order
+        moved = set(keys)
+        target = snap_boundary(self.library_list.units, boundary)
+        # The visible target supplies a boundary in the full list, including filtered rows.
+        projected = [key for key in order[:target] if key not in moved]
+        projected.extend(keys)
+        projected.extend(key for key in order[target:] if key not in moved)
+        if projected == order:
+            return self.library_order
+        participants = self.available_keys | moved
+        slots = iter(projected)
+        return [next(slots) if key in participants else key for key in self.library_order]
+
+    def move_library_entries(self, values, boundary):
+        indices = [
+            self.library_positions[key] for key in values if isinstance(key, str) and key in self.library_positions
+        ]
+        keys = [self.library_keys[index] for index in expand_selection(self.library_list.units, indices)]
+        if not keys:
+            return
+        order = self.reordered_library(keys, boundary)
+        if self.edit_profile("调整可用 Mod 顺序", self.profile, library_order=order):
+            selected = next((key for key in keys if ModLocation("library", key) in self.matching_targets["library"]),
+                            keys[0])
+            self.library_list.land_at(self.library_positions[selected])
+            self.statusBar().showMessage(f"已调整 {len(keys)} 个可用 Mod 的位置。", 3500)
+
+    def dragged_plan_indices(self, payload):
+        if "entry_ids" in payload:
+            identities = payload["entry_ids"]
+            return [self.plan_positions[key] for key in identities if isinstance(key, str)
+                    and key in self.plan_positions] if isinstance(identities, list) else []
+        return [index for index in payload.get("values", ())
+                if type(index) is int and 0 <= index < len(self.profile.entries)]
 
     def move_plan_entries(self, indices, boundary):
-        indices = expand_selection(self.plan_units, indices)
-        ordered = move_entries(self.profile.entries, indices, snap_boundary(self.plan_units, boundary))
-        self.edit_profile("移动 Mod", replace(self.profile, entries=ordered))
+        indices = expand_selection(self.plan_move_units, indices)
+        moved = [self.profile.entries[index].id for index in indices]
+        ordered = move_entries(self.profile.entries, indices, snap_boundary(self.plan_move_units, boundary))
+        if self.edit_profile("移动 Mod", replace(self.profile, entries=ordered)):
+            start = min(self.plan_positions[identity] for identity in moved)
+            self.profile_list.land_at(start)
+            self.statusBar().showMessage(f"已移动 {len(moved)} 项，从计划 #{start + 1} 开始。", 3500)
+        elif moved:
+            self.statusBar().showMessage("顺序未变化。", 2500)
 
     def drop_group_members(self, side, identities, boundary):
         rows = {(group.id, row.entry.id): (group, row) for group, members in self.group_rows for row in members}
@@ -1901,15 +2303,16 @@ class MainWindow(QMainWindow):
             return
         selected = [rows[pair] for pair in dict.fromkeys(map(tuple, identities))]
         if side == "library":
-            if len(selected) == 1 and (target := selected[0][1].target).side == "profile":
-                self.remove_indices([self.plan_positions[target.identity]])
+            target = boundary if self.library_list.manual_order else None
+            self.remove_indices([self.plan_positions[row.target.identity] for _, row in selected
+                                 if row.target.side == "profile"], locate=True, library_boundary=target)
             return
         if side != "profile" or not self.can_reorder_manually():
             return
         try:
             if missing := next((row for _, row in selected if row.target.side == "group"), None):
                 raise ValueError(f"请先匹配组员「{missing.name}」，再把它拖入计划。")
-            updated, member_ids = self.prepare_group_selection(selected, boundary)
+            updated, member_ids = self.prepare_group_selection(selected, snap_boundary(self.plan_move_units, boundary))
             added = self.apply_group_drop("从分组拖入计划", updated, member_ids)
             if added is not None:
                 note = self.requirement_notice(added) if added else ""
@@ -1970,7 +2373,11 @@ class MainWindow(QMainWindow):
             if self.profile is not original or self.mods is not installed or self.file_tool_keys is not exclusions:
                 self.statusBar().showMessage("计划或扫描结果已变化，请重新拖放。", 5500)
                 return None
-        self.edit_profile(action, updated)
+        if self.edit_profile(action, updated):
+            affected = moved | (self.plan_positions.keys() - before.keys())
+            positions = [self.plan_positions[identity] for identity in affected if identity in self.plan_positions]
+            if positions:
+                self.profile_list.land_at(min(positions))
         return added
 
     def nudge(self, direction):
@@ -1980,13 +2387,12 @@ class MainWindow(QMainWindow):
         if not indices:
             return
         entries = self.profile.entries
-        order = nudge_units(self.plan_units, indices, direction)
+        order = nudge_units(self.plan_move_units, indices, direction)
         self.edit_profile("移动 Mod", replace(self.profile, entries=[entries[index] for index in order]))
 
     def can_reorder_manually(self):
-        collapsed = self.collapsed_groups.intersection(group.anchor for group in self.profile.groups)
-        if self.plan_is_filtered() or collapsed:
-            self.statusBar().showMessage("请先清除筛选并展开分组，再调整顺序。", 5000)
+        if self.plan_is_filtered():
+            self.statusBar().showMessage("请先清除筛选，再调整顺序。", 5000)
             return False
         return True
 
@@ -2024,6 +2430,10 @@ class MainWindow(QMainWindow):
         records = [record for record in self.search_records["profile"]
                    if self.resolved[self.plan_positions[record.target.identity]].mod is None]
         records += self.search_records["group"]
+        records += [
+            self.search_record(ModLocation("lock", identity), None, row, f"未启用联锁 · {lock.title}")
+            for identity, (lock, row) in self.pending_lock_members.items()
+        ]
         if not records:
             return
         picker = GlobalSearchDialog(records, self, pick_mod=True)
@@ -2031,7 +2441,12 @@ class MainWindow(QMainWindow):
         accepted = picker.exec() == QDialog.DialogCode.Accepted
         target = picker.target
         picker.deleteLater()
-        if not accepted or not target or not self.location_exists(target):
+        if not accepted or not target:
+            return
+        if target.side == "lock":
+            self.relink_library_member(target.identity, mod)
+            return
+        if not self.location_exists(target):
             return
         if target.side == "group":
             group_id, member_id = target.identity.split(":", 1)
@@ -2043,6 +2458,30 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(str(exc), 6500)
         else:
             self.navigate(target, focus=False)
+
+    def relink_library_member(self, identity, mod):
+        pending = self.pending_lock_members.get(identity)
+        if not pending or mod.key not in self.available_keys:
+            return
+        lock, row = pending
+        if self.available_locks.get(mod.key) or (row.entry.reference != mod.reference and any(
+            entry.reference == mod.reference for entry in lock.members
+        )):
+            self.error("无法匹配联锁成员", "所选 Mod 已属于联锁，请选择另一项。")
+            return
+        replacement = replace(ProfileEntry.from_mod(mod, pinned=True), id=row.entry.id)
+        updated = replace(lock, members=tuple(replacement if entry.id == replacement.id else entry
+                                             for entry in lock.members))
+        original = row.entry.reference
+        still_used = any(entry.reference == original for entry in self.profile.entries) or any(
+            (container.id, entry.id) != (lock.id, row.entry.id) and entry.reference == original
+            for container in (*self.profile.mod_groups, *self.profile.library_locks) for entry in container.members
+        )
+        rules = self.profile.rules if still_used else self.retarget_rules(self.profile.rules, original, mod.reference)
+        self.edit_profile("手动匹配联锁成员", replace(
+            self.profile, rules=rules,
+            library_locks=[updated if item.id == lock.id else item for item in self.profile.library_locks],
+        ))
 
     def replace_plan_mod(self, identity, mod, action):
         index = self.plan_positions[identity]
@@ -2622,7 +3061,8 @@ class MainWindow(QMainWindow):
             dialog = SaveDialog(
                 self.data_dir, self.settings.steam_paths, game_paths, self.mods, self.resolved, self,
                 profile=self.profile, initial_path=initial_path, new_campaign=self.open_new_campaign,
-                rule_marks=self.rule_marks(),
+                rule_marks=self.rule_marks(), backup_store=self.save_backup_store(),
+                change_backup_directory=self.change_save_backup_directory,
             )
             result = dialog.exec()
             state, switch_to, imported_state = dialog.state, dialog.switch_to, dialog.import_state
@@ -2644,12 +3084,27 @@ class MainWindow(QMainWindow):
             return
         try:
             imported = self.store.new(
-                f"档位 · {imported_state.path.parent.name}", entries_from_slot(imported_state, self.mods)
+                f"档位 · {imported_state.path.parent.name}",
+                entries_from_slot(imported_state, self.mods, game_roots=game_paths),
             )
             self.activate_profile(imported)
             self.statusBar().showMessage("已从档位创建独立方案。", 4500)
         except (OSError, ValueError) as exc:
             self.error("无法从档位创建方案", str(exc))
+
+    def save_backup_store(self):
+        return SaveBackups(self.data_dir, self.settings.save_backup_directory,
+                           self.settings.previous_backup_directories)
+
+    def change_save_backup_directory(self, directory):
+        root = str(Path(directory).resolve(strict=True)) if directory else ""
+        previous = dict.fromkeys((*self.settings.previous_backup_directories,
+                                  self.settings.save_backup_directory))
+        updated = replace(self.settings, save_backup_directory=root,
+                          previous_backup_directories=[path for path in previous if path and path != root])
+        updated.save(self.data_dir)
+        self.settings = updated
+        return self.save_backup_store()
 
     def save_profile(self):
         try:
@@ -2791,14 +3246,18 @@ class MainWindow(QMainWindow):
             group_only = self.unique_group_members(
                 entry for group in profile.mod_groups for entry in group.members if entry.reference not in current_refs
             )
-            sections = [("计划", profile.entries), ("仅在分组中", group_only)]
+            locked_only = self.unique_group_members(
+                entry for lock in profile.library_locks for entry in lock.members if entry.reference not in current_refs
+            )
+            sections = [("计划", profile.entries), ("仅在分组中", group_only), ("未启用联锁", locked_only)]
             matches = transfer_matches(self.mods, sections, self.discovery is not None)
             summary = [f"{len(profile.entries)} 个计划 Mod"]
-            if profile.mod_groups or profile.locks or profile.rules:
-                summary.append(f"{len(profile.mod_groups)} 个分组 · {len(profile.locks)} 组联锁 · {len(profile.rules)} 条规则")
-            lead = (profile.entries or group_only)[:5]
+            lock_count = len(profile.locks) + len(profile.library_locks)
+            if profile.mod_groups or lock_count or profile.rules:
+                summary.append(f"{len(profile.mod_groups)} 个分组 · {lock_count} 组联锁 · {len(profile.rules)} 条规则")
+            lead = (profile.entries or group_only or locked_only)[:5]
             if lead:
-                heading = "计划开头" if profile.entries else "分组中的 Mod"
+                heading = "计划开头" if profile.entries else "分组中的 Mod" if group_only else "未启用的联锁成员"
                 lines = [
                     f"{index:02d}  {self.display_name(entry.reference, entry.name)}"
                     for index, entry in enumerate(lead, 1)
@@ -2970,6 +3429,8 @@ class MainWindow(QMainWindow):
             self.settings = settings
         mod = parse_mod(folder, Source.LOCAL)
         self.mods = [*self.mods, mod]
+        if self.settings.library_order or self.settings.library_sort == "manual":
+            self.save_library_settings(library_order=self.complete_library_order())
         self.refresh_classifications()
         self.refresh_tag_options()
         self.render_lists()
@@ -2985,19 +3446,46 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             self.error("无法卸载本地 Mod", str(exc))
             return
-        profiles = [self.profile, *(profile for profile in self.store.list()[0] if profile.id != self.profile.id)]
+        current = self.profile
+        profiles = [current, *(profile for profile in self.store.list()[0] if profile.id != current.id)]
         names = [
             profile.name for profile in profiles if any(
                 entry.reference == mod.reference
-                for entry in (*profile.entries, *(member for group in profile.mod_groups for member in group.members))
+                for entry in (
+                    *profile.entries,
+                    *(member for group in (*profile.mod_groups, *profile.library_locks) for member in group.members),
+                )
             )
         ]
         detail = f"将「{mod.name}」移到 Windows 回收站。\n\n{folder}"
         if names:
-            detail += "\n\n以下方案引用了这个 Mod，条目将等待重新匹配。\n" + "\n".join(names)
-        if not confirmation_dialog(self, "卸载本地 Mod", detail, "移到回收站"):
+            detail += "\n\n引用该 Mod 的方案\n" + "\n".join(names)
+        cleanup = None
+        options = {}
+        indices = [index for index, row in enumerate(self.resolved) if row.mod == mod]
+        if current.name in names:
+            cleanup = QCheckBox("同时清理当前方案的计划、分组和联锁引用")
+            options["option"] = cleanup
+            affected = expand_selection(self.plan_units, indices)
+            references = {mod.reference, *(current.entries[index].reference for index in affected)}
+            groups = [group.title for group in current.mod_groups
+                      if any(member.reference in references for member in group.members)]
+            detail += f"\n\n勾选清理时，当前计划将移出 {len(affected)} 项。"
+            if groups:
+                detail += "\n涉及分组 · " + "、".join(groups)
+            if library_locks := [lock.title for lock in current.library_locks
+                                 if any(member.reference in references for member in lock.members)]:
+                detail += "\n涉及未启用联锁 · " + "、".join(library_locks)
+            if len(affected) > len(indices):
+                detail += "\n联锁组会整组移出计划。"
+        if not confirmation_dialog(self, "卸载本地 Mod", detail, "移到回收站", **options):
             return
+        updated = None
         try:
+            if self.profile is not current:
+                raise ValueError("当前方案已变化，请重新核对卸载范围。")
+            if cleanup is not None and cleanup.isChecked():
+                updated, _ = self.removal_draft(indices, clear_groups=True, extra_references=(mod.reference,))
             require_game_stopped()
             if original.st_ino != local_installation(mod, roots).stat().st_ino:
                 raise ValueError("目录已变化，请重新扫描后再操作。")
@@ -3010,7 +3498,8 @@ class MainWindow(QMainWindow):
         self.mods = [item for item in self.mods if item.key != mod.key]
         self.refresh_classifications()
         self.refresh_tag_options()
-        self.render_lists()
+        if updated is None or not self.edit_profile("卸载并清理当前方案引用", updated):
+            self.render_lists()
         self.request_rescan()
         self.statusBar().showMessage(f"已将「{mod.name}」移到回收站。", 5000)
 
@@ -3124,6 +3613,8 @@ class MainWindow(QMainWindow):
         self.discovery = discovery
         self.scan_result = result
         self.mods = result.mods
+        if self.settings.library_order or self.settings.library_sort == "manual":
+            self.save_library_settings(library_order=self.complete_library_order())
         self._file_scope = None
         self.dock.set_issues(result)
         self.refresh_classifications()

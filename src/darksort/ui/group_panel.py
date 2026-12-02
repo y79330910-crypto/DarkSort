@@ -1,6 +1,6 @@
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from darksort.models import ModGroup, ProfileEntry
 from darksort.search import ModLocation, search_text
 from darksort.settings import MARK_COLORS
-from darksort.ui.mod_list import ROLE, GroupDragHandle, GroupMemberTree
+from darksort.ui.mod_list import MIME, ROLE, GroupDragHandle, GroupMemberTree, ModList, drag_payload
 from darksort.ui.mod_menu import MenuCommand
 from darksort.ui.theme import current_theme, icon, problem_color
 
@@ -50,6 +50,42 @@ def icon_control(glyph, title, action, widget=None):
     if action is not None:
         button.clicked.connect(action)
     return button
+
+
+class NewGroupButton(QPushButton):
+    mods_dropped = Signal(object)
+
+    def show_drop_target(self, active):
+        if self.property("ruleDropTarget") == active:
+            return
+        self.setProperty("ruleDropTarget", active)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def dragEnterEvent(self, event):
+        if isinstance(event.source(), ModList) and event.mimeData().hasFormat(MIME):
+            self.show_drop_target(True)
+            event.acceptProposedAction()
+        else:
+            self.show_drop_target(False)
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event):
+        self.show_drop_target(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.show_drop_target(False)
+        payload = drag_payload(event)
+        if payload and isinstance(event.source(), ModList):
+            QTimer.singleShot(0, self, lambda: self.mods_dropped.emit(payload))
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
 
 class GroupShelf(QWidget):
@@ -79,9 +115,12 @@ class GroupShelf(QWidget):
         templates.setToolTip("从文件载入一个分组模板")
         templates.clicked.connect(window.import_group_template)
         toolbar.addWidget(templates)
-        create = QPushButton("新建分组", objectName="quiet")
+        create = NewGroupButton("新建分组", objectName="quiet")
         create.setIcon(icon("plus"))
+        create.setAcceptDrops(True)
+        create.setToolTip("新建分组，也可以把计划或可用 Mod 拖到这里")
         create.clicked.connect(lambda: window.edit_mod_group())
+        create.mods_dropped.connect(lambda payload: window.drop_mods_into_group(payload, ""))
         toolbar.addWidget(create)
         layout.addLayout(toolbar)
         self.empty = QLabel(objectName="muted")
@@ -97,6 +136,8 @@ class GroupShelf(QWidget):
         self.tree.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.member_moved.connect(window.move_group_member)
+        self.tree.group_moved.connect(window.move_mod_group)
+        self.tree.members_dropped.connect(window.drop_mods_into_group)
         self.tree.drag_state_changed.connect(self.set_drag_active)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.member_menu)
@@ -120,12 +161,24 @@ class GroupShelf(QWidget):
         self.render()
 
     def expand_all(self, expanded):
-        if self.data:
-            collapsed = self.collapse_state()
-            collapsed.clear()
-            if not expanded:
-                collapsed.update(group.id for group, _ in self.data[1])
-        self.render()
+        if self.data is None:
+            return
+        collapsed = self.collapse_state()
+        collapsed.clear()
+        if not expanded:
+            collapsed.update(group.id for group, _ in self.data[1])
+        if self.drag_active:
+            self.pending_render = True
+            return
+        self.tree.setUpdatesEnabled(False)
+        try:
+            with QSignalBlocker(self.tree):
+                for index in range(self.tree.topLevelItemCount()):
+                    item = self.tree.topLevelItem(index)
+                    item.setExpanded(expanded)
+                    self.update_expansion_control(item.data(0, ROLE), expanded)
+        finally:
+            self.tree.setUpdatesEnabled(True)
 
     def filter_groups(self):
         self.search_collapsed.clear()
@@ -148,10 +201,15 @@ class GroupShelf(QWidget):
             collapsed.discard(data)
         else:
             collapsed.add(data)
-        control = self.headers.get(data)
+        self.update_expansion_control(data, expanded)
+
+    def update_expansion_control(self, identity, expanded):
+        control = self.headers.get(identity)
         if control:
-            control.setIcon(icon("down" if expanded else "next"))
             text = "折叠分组" if expanded else "展开分组"
+            if control.accessibleName() == text:
+                return
+            control.setIcon(icon("down" if expanded else "next"))
             control.setToolTip(text)
             control.setAccessibleName(text)
 
@@ -189,12 +247,13 @@ class GroupShelf(QWidget):
                 for number, row in indexed:
                     self.add_member(item, number, row)
                 item.setExpanded(open_group)
+            self.tree.doItemsLayout()
             scroll.setValue(position)
         shown = self.tree.topLevelItemCount()
         self.empty.setVisible(not shown)
         self.empty.setText(
             "没有找到匹配的分组或组员。" if query
-            else "选中 Mod 后右键加入分组，也可以新建分组或载入模板。"
+            else "将计划或可用 Mod 拖到下方列表或「新建分组」。"
         )
 
     def make_header(self, profile_id, group, rows, item, expanded):
@@ -208,10 +267,9 @@ class GroupShelf(QWidget):
         header = QHBoxLayout(card)
         header.setContentsMargins(3, 2, 3, 2)
         header.setSpacing(2)
-        grip = GroupDragHandle(profile_id, group.id, group.title, card)
+        grip = GroupDragHandle(profile_id, group.id, group.title, len(rows), self.tree.drag_return, card)
         icon_control("grip", grip.toolTip(), None, grip)
         grip.setAccessibleName(f"拖动分组 {group.title}")
-        grip.setEnabled(bool(rows))
         grip.drag_state_changed.connect(self.set_drag_active)
         header.addWidget(grip)
         toggle = icon_control("down" if expanded else "next", "折叠分组" if expanded else "展开分组",
@@ -273,13 +331,17 @@ class GroupShelf(QWidget):
         if not item or not item.parent():
             return
         row, identity = item.data(0, ROLE), item.parent().data(0, ROLE)
-        commands = {"remove_member": MenuCommand(lambda: self.window.remove_group_member(identity, row.entry.id))}
+        members = [child for child in self.tree.selectedItems() if child.parent()] if item.isSelected() else [item]
+        pairs = [(child.parent().data(0, ROLE), child.data(0, ROLE).entry.id) for child in members]
+        commands = {"remove_member": MenuCommand(
+            lambda: self.window.remove_group_members(pairs),
+            title=f"移出所选 {len(pairs)} 项" if len(pairs) > 1 else "",
+        )}
         if row.target.side == "group":
             commands["match_member"] = MenuCommand(lambda: self.window.relink_group_member(identity, row.entry.id))
         else:
             commands["locate"] = MenuCommand(lambda: self.window.navigate(row.target))
-        selected = [child.data(0, ROLE).target for child in self.tree.selectedItems()
-                    if child.parent() == item.parent()]
+        selected = [child.data(0, ROLE).target for child in members if child.parent() == item.parent()]
         self.window.show_mod_context_menu(
             self.tree, self.tree.viewport().mapToGlobal(point), "group", row.target, selected, extra=commands,
         )

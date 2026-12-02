@@ -3,8 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from darksort.adapters.dson import SavedMod, supported_mod
-from darksort.adapters.saves import SaveState, entries_from_slot, save_entry_mod
+from darksort.adapters.dson import LOCAL_MOD_SOURCE, SavedMod, supported_game_mod
+from darksort.adapters.saves import SaveState, SlotModMatch, match_slot_mods, save_entry_mod
 from darksort.history import retained_order
 from darksort.models import Mod, ResolvedEntry, Source, path_key
 from darksort.storage import atomic_json, read_json
@@ -59,6 +59,8 @@ class SlotComparison:
     slot_only: int
     moves: int
     unknown: int
+    slot_matches: tuple[SlotModMatch, ...]
+    previous_positions: tuple[int | None, ...]
 
 
 def plan_identity(row: ResolvedEntry) -> SavedMod | None:
@@ -66,26 +68,36 @@ def plan_identity(row: ResolvedEntry) -> SavedMod | None:
     candidate = save_entry_mod(row.mod) if row.mod else None
     if candidate is None and entry.source == Source.WORKSHOP and entry.workshop_id:
         candidate = SavedMod(entry.workshop_id, "Steam")
-    return candidate if candidate and supported_mod(candidate) else None
+    return candidate if candidate and supported_game_mod(candidate) else None
 
 
 def compare_slot(
-    state: SaveState, installed: list[Mod], resolved: list[ResolvedEntry]
+    state: SaveState, installed: list[Mod], resolved: list[ResolvedEntry], *, game_roots=(),
 ) -> SlotComparison:
-    current = entries_from_slot(state, installed)
+    planned_roots = {
+        Path(row.mod.path).parent.parent.resolve()
+        for row in resolved if row.mod and row.mod.source is Source.LOCAL
+    }
+    if len(planned_roots) == 1 and planned_roots <= {path.resolve() for path in game_roots}:
+        game_roots = tuple(planned_roots)
+    current = match_slot_mods(state, installed, game_roots=game_roots)
     positions = defaultdict(deque)
-    for old, mod in enumerate(state.mods):
-        positions[mod.key].append(old)
+    for old, (saved, match) in enumerate(zip(state.mods, current, strict=True)):
+        if saved.source != LOCAL_MOD_SOURCE or match.entry.path:
+            positions[(match.repair or saved).key].append(old)
     identities = [plan_identity(row) for row in resolved]
     matches = {}
     for new, identity in enumerate(identities):
         if identity and positions[identity.key]:
             matches[new] = positions[identity.key].popleft()
     stationary = retained_order(list(matches.items()))
-    missing = {old for remainder in positions.values() for old in remainder}
+    missing = set(range(len(current))) - set(matches.values())
     current_lines = tuple(
-        f"{old + 1:02d}  {entry.name}" + ("  ·  仅档位" if old in missing else "")
-        for old, entry in enumerate(current)
+        f"{old + 1:02d}  {match.entry.name}"
+        + ("  ·  仅档位" if old in missing else "")
+        + ("  ·  可修正标题" if match.repair else "")
+        + ("  ·  待匹配安装" if state.mods[old].source == LOCAL_MOD_SOURCE and not match.entry.path else "")
+        for old, match in enumerate(current)
     )
     desired_lines = []
     plan_only = unknown = 0
@@ -101,9 +113,13 @@ def compare_slot(
             explanation = f"档位 #{old + 1} → #{new + 1}"
         else:
             explanation = "已有"
+        if old is not None and current[old].repair:
+            explanation += " · 可修正标题"
         if row.mod is None:
             explanation += " · 待匹配安装"
         desired_lines.append(f"{new + 1:02d}  {row.entry.name}  ·  {explanation}")
     return SlotComparison(
-        current_lines, tuple(desired_lines), plan_only, len(missing), len(matches) - len(stationary), unknown
+        current_lines, tuple(desired_lines), plan_only, len(missing),
+        len(matches) - len(stationary), unknown, current,
+        tuple(matches.get(index) for index in range(len(resolved))),
     )

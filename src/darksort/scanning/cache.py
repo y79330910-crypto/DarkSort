@@ -6,7 +6,7 @@ from pathlib import Path
 
 from darksort.models import Mod, Source, path_key
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 
 def signature(folder: Path) -> str:

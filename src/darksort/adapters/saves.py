@@ -8,16 +8,33 @@ import os
 import subprocess
 import sys
 import uuid
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
 from platformdirs import user_documents_path
 
-from darksort.adapters.dson import MAGIC, UGCS, DsonDocument, SavedMod, supported_mod
-from darksort.models import Mod, ProfileEntry, ResolvedEntry, Source, path_key
+from darksort.adapters.dson import (
+    LOCAL_MOD_SOURCE,
+    MAGIC,
+    UGCS,
+    DsonDocument,
+    SavedMod,
+    supported_game_mod,
+)
+from darksort.models import (
+    MAX_LOCAL_TITLE_BYTES,
+    Mod,
+    ProfileEntry,
+    ResolvedEntry,
+    Source,
+    path_key,
+)
 from darksort.scanning.discovery import steam_locations
-from darksort.scanning.metadata import parse_mod
+from darksort.scanning.metadata import game_project_title, parse_mod, read_project_xml
 from darksort.storage import atomic_bytes, atomic_json, read_json
 
 SAVE_FILE = "persist.game.json"
@@ -143,28 +160,83 @@ def read_slot(path: Path) -> SaveState:
 def save_entry_mod(mod: Mod) -> SavedMod | None:
     if mod.source is Source.WORKSHOP and mod.workshop_id:
         return SavedMod(mod.workshop_id, "Steam")
-    if mod.source is Source.LOCAL and mod.project_title:
-        return SavedMod(mod.project_title, "mod_local_source")
+    if mod.source is Source.LOCAL and mod.project_title.strip():
+        return SavedMod(mod.project_title, LOCAL_MOD_SOURCE)
     return None
 
 
-def entries_from_slot(state: SaveState, installed: list[Mod]) -> list[ProfileEntry]:
-    by_key = {}
+def _game_local_titles(parent: Path) -> list[tuple[Path, str]]:
+    if not parent.is_dir():
+        return []
+    titles = []
+    for folder in parent.iterdir():
+        project = folder / "project.xml"
+        if not project.is_file():
+            continue
+        try:
+            title = game_project_title(read_project_xml(project))
+        except (FileNotFoundError, NotADirectoryError, ValueError, LookupError,
+                ElementTree.ParseError, DefusedXmlException):
+            continue
+        if title.strip():
+            titles.append((folder.resolve(), title))
+    return titles
+
+
+@dataclass(frozen=True)
+class SlotModMatch:
+    entry: ProfileEntry
+    repair: SavedMod | None = None
+
+
+def match_slot_mods(
+    state: SaveState, installed: list[Mod], *, game_roots=(),
+) -> tuple[SlotModMatch, ...]:
+    identities = defaultdict(list)
+    trimmed = defaultdict(list)
     for mod in installed:
-        if saved := save_entry_mod(mod):
-            by_key.setdefault(saved.key, []).append(mod)
-    entries = []
+        if (mod.source is Source.WORKSHOP or not game_roots) and (saved := save_entry_mod(mod)):
+            identities[saved.key].append(mod)
+            if saved.source == LOCAL_MOD_SOURCE and supported_game_mod(saved):
+                trimmed[saved.name.strip()].append((saved, mod))
+    if game_roots and any(mod.source == LOCAL_MOD_SOURCE for mod in state.mods):
+        known = {path_key(mod.path): mod for mod in installed if mod.source is Source.LOCAL}
+        for parent in dict.fromkeys((root / "mods").resolve() for root in game_roots):
+            for folder, title in _game_local_titles(parent):
+                mod = known.get(path_key(folder))
+                if mod and mod.project_title != title:
+                    mod = None
+                saved = SavedMod(title, LOCAL_MOD_SOURCE)
+                identities[saved.key].append(mod)
+                if supported_game_mod(saved):
+                    trimmed[title.strip()].append((saved, mod))
+    counts = Counter(saved.key for saved in state.mods)
+    matches = []
     for saved in state.mods:
-        candidates = by_key.get(saved.key, [])
-        if len(candidates) == 1:
-            entries.append(ProfileEntry.from_mod(candidates[0]))
+        candidates = identities.get(saved.key, [])
+        if len(candidates) == 1 and candidates[0] is not None:
+            matches.append(SlotModMatch(ProfileEntry.from_mod(candidates[0])))
+            continue
+        if saved.source == LOCAL_MOD_SOURCE and not candidates and counts[saved.key] == 1:
+            repairs = trimmed.get(saved.name, [])
+            if len(repairs) == 1:
+                repair, mod = repairs[0]
+                if mod is not None and repair.key not in counts:
+                    matches.append(SlotModMatch(ProfileEntry.from_mod(mod), repair))
+                    continue
+        if saved.source == LOCAL_MOD_SOURCE:
+            entry = ProfileEntry(saved.name, Source.LOCAL, "")
         elif saved.source.casefold() == "steam" and saved.name.isascii() and saved.name.isdecimal():
             name = candidates[0].name if candidates else f"Workshop {saved.name}"
-            entries.append(ProfileEntry(name, Source.WORKSHOP, "", saved.name))
+            entry = ProfileEntry(name, Source.WORKSHOP, "", saved.name)
         else:
-            name = saved.name if saved.source == "mod_local_source" else f"{saved.name} · {saved.source}"
-            entries.append(ProfileEntry(name, Source.LOCAL, ""))
-    return entries
+            entry = ProfileEntry(f"{saved.name} · {saved.source}", Source.LOCAL, "")
+        matches.append(SlotModMatch(entry))
+    return tuple(matches)
+
+
+def entries_from_slot(state: SaveState, installed: list[Mod], *, game_roots=()) -> list[ProfileEntry]:
+    return [match.entry for match in match_slot_mods(state, installed, game_roots=game_roots)]
 
 
 def mods_for_slot(
@@ -175,13 +247,24 @@ def mods_for_slot(
 
     validate_requirements(rules, resolved)
     game_mods = {(root / "mods").resolve() for root in game_roots}
+    selected_dirs = {
+        Path(row.mod.path).parent.resolve()
+        for row in resolved if row.mod and row.mod.source is Source.LOCAL
+    }
+    if selected_dirs - game_mods:
+        raise ValueError("计划中的本地 Mod 必须位于目标游戏的 mods 目录。")
+    if len(selected_dirs) > 1:
+        raise ValueError("计划中的本地 Mod 分布在多套游戏安装，请使用同一套安装的 Mod。")
+    local_titles = defaultdict(list)
+    for parent in selected_dirs:
+        for folder, title in _game_local_titles(parent):
+            # The game can truncate a neighboring Mod's oversized title to this name.
+            local_titles[title.encode("utf-8")[:MAX_LOCAL_TITLE_BYTES]].append(path_key(folder))
     deployed = deployed_mod_references(game_roots)
-    by_key = {}
+    workshop = defaultdict(list)
     for mod in installed:
-        if mod.source == Source.LOCAL and Path(mod.path).parent.resolve() not in game_mods:
-            continue
-        if saved := save_entry_mod(mod):
-            by_key.setdefault(saved.key, []).append(mod)
+        if mod.source is Source.WORKSHOP and (saved := save_entry_mod(mod)):
+            workshop[saved.key].append(path_key(mod.path))
     result = []
     seen = set()
     for row in resolved:
@@ -195,14 +278,23 @@ def mods_for_slot(
             raise ValueError(f"{mod.name} 的安装目录已变动，请先重新扫描。")
         freshly_read = parse_mod(root, mod.source)
         saved = save_entry_mod(freshly_read)
+        if mod.source is Source.LOCAL and not saved:
+            detail = next((warning for warning in freshly_read.warnings if "project.xml" in warning),
+                          "缺少可用的 <Title>。")
+            raise ValueError(f"{mod.name} 的游戏标识无法确认。\n{root / 'project.xml'}\n{detail}")
+        if saved and saved.source == LOCAL_MOD_SOURCE and not supported_game_mod(saved):
+            raise ValueError(f"{mod.name} 的 <Title> 超过 {MAX_LOCAL_TITLE_BYTES} 个 UTF-8 字节。"
+                             f"\n{root / 'project.xml'}")
         if (
-            not saved or not supported_mod(saved) or saved != save_entry_mod(mod)
+            not saved or not supported_game_mod(saved) or saved != save_entry_mod(mod)
             or (mod.source == Source.WORKSHOP and root.name != saved.name)
         ):
-            raise ValueError(f"{mod.name} 的游戏标识无法确认，请检查目录和 project.xml。")
-        candidates = by_key.get(saved.key, [])
-        if len(candidates) != 1 or candidates[0].key != mod.key or saved.key in seen:
-            raise ValueError(f"{mod.name} 在游戏 Mod 目录中的来源或标题不唯一。")
+            raise ValueError(f"{mod.name} 的游戏标识无法确认，请重新扫描并检查 {root / 'project.xml'}。")
+        candidates = (local_titles[saved.name.encode("utf-8")] if saved.source == LOCAL_MOD_SOURCE
+                      else workshop[saved.key])
+        if candidates != [path_key(root)] or saved.key in seen:
+            details = "\n" + "\n".join(candidates) if len(candidates) > 1 else ""
+            raise ValueError(f"{mod.name} 在游戏 Mod 目录中的来源或标题不唯一。{details}")
         seen.add(saved.key)
         result.append(saved)
     return tuple(result)
@@ -211,7 +303,7 @@ def mods_for_slot(
 def prepare_write(state: SaveState, mods: tuple[SavedMod, ...]) -> SavePlan:
     if state.read_only_reason:
         raise ValueError(state.read_only_reason)
-    if any(not supported_mod(mod) for mod in mods) or len({mod.key for mod in mods}) != len(mods):
+    if any(not supported_game_mod(mod) for mod in mods) or len({mod.key for mod in mods}) != len(mods):
         raise ValueError("计划含有无效或重复的游戏 Mod 标识。")
     original = DsonDocument.read(state.raw)
     reason = original.write_reason()
@@ -227,17 +319,25 @@ def prepare_write(state: SaveState, mods: tuple[SavedMod, ...]) -> SavePlan:
 
 
 class SaveBackups:
-    def __init__(self, data_dir: Path):
-        self.root = data_dir / "save-backups"
+    def __init__(self, data_dir: Path, directory: str = "", previous=()):
+        self.default_root = (data_dir / "save-backups").resolve()
+        self.root = Path(directory).resolve() if directory else self.default_root
+        self.roots = tuple(dict.fromkeys((self.root, self.default_root, *(Path(path).resolve() for path in previous if path))))
+
+    @staticmethod
+    def slot_key(target: Path) -> str:
+        return sha256(path_key(target).encode("utf-8"))[:20]
 
     def capture(self, plan: SavePlan) -> Backup:
         state = plan.state
         created = datetime.now(UTC)
-        key = sha256(path_key(state.path).encode("utf-8"))[:20]
+        key = self.slot_key(state.path)
         backup = Backup(
             self.root / key / str(uuid.uuid4()), created, state.path,
             state.digest, sha256(plan.payload), plan.reason,
         )
+        if backup.directory.resolve() != backup.directory:
+            raise ValueError("备份目录被重定向，请更改备份位置。")
         original = backup.directory / SAVE_FILE
         atomic_bytes(original, state.raw)
         if sha256(original.read_bytes()) != backup.before:
@@ -256,10 +356,13 @@ class SaveBackups:
         return backup
 
     def list(self, target: Path) -> tuple[list[Backup], list[str]]:
-        key = sha256(path_key(target).encode("utf-8"))[:20]
+        key = self.slot_key(target)
         backups, errors = [], []
-        for path in (self.root / key).glob("*/backup.json"):
+        paths = (path for root in self.roots for path in (root / key).glob("*/backup.json"))
+        for path in paths:
             try:
+                if path.resolve() != path or uuid.UUID(path.parent.name).version != 4:
+                    raise ValueError("备份目录格式无效或已被重定向。")
                 data = read_json(path)
                 if (
                     data.get("format") != "darksort.save-backup"
@@ -277,6 +380,16 @@ class SaveBackups:
                 errors.append(f"{path.parent.name} · {exc}")
         backups.sort(key=lambda backup: backup.created, reverse=True)
         return backups, errors
+
+    def directory_for_deletion(self, target: Path, backup: Backup) -> Path:
+        directory = backup.directory.resolve(strict=True)
+        if (
+            directory != backup.directory or directory.parent.parent not in self.roots
+            or directory.parent.name != self.slot_key(target) or uuid.UUID(directory.name).version != 4
+            or backup not in self.list(target)[0]
+        ):
+            raise ValueError("备份已变化，请刷新列表后再删除。")
+        return directory
 
     def prepare_restore(self, state: SaveState, backup: Backup) -> SavePlan:
         if state.path != backup.target or state.digest != backup.after:
@@ -393,7 +506,10 @@ def commit(plan: SavePlan, backups: SaveBackups) -> Backup | None:
         with locked_read(target) as stream:
             if read_bounded(stream) != state.raw:
                 raise ValueError("档位内容已改变，请重新读取和预览。")
-            backup = backups.capture(plan)
+            try:
+                backup = backups.capture(plan)
+            except OSError as exc:
+                raise OSError(f"无法写入备份目录「{backups.root}」。\n{exc}") from exc
             atomic_bytes(pending, plan.payload)
             if pending.read_bytes() != plan.payload:
                 raise OSError("同目录临时存档校验失败。")

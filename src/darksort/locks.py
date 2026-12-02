@@ -32,6 +32,14 @@ def snap_boundary(units: list[range], boundary: int) -> int:
     return boundary
 
 
+def protect_ranges(units: list[range], protected: list[range]) -> list[range]:
+    boundaries = {0, *(unit.stop for unit in units)}
+    for span in protected:
+        boundaries.difference_update(range(span.start + 1, span.stop))
+    ordered = sorted(boundaries)
+    return [range(first, last) for first, last in zip(ordered, ordered[1:])]
+
+
 def nudge_units(units: list[range], indices, direction: int) -> list[int]:
     selected = set(indices)
     occupied = {i for i, unit in enumerate(units) if selected.intersection(unit)}

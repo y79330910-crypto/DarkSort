@@ -120,7 +120,12 @@ class ProfileManagerDialog(QDialog):
             return
         profile = item.data(ROLE)
         sections = []
-        for title, entries in (("计划", profile.entries), *((group.title, group.members) for group in profile.mod_groups)):
+        parts = [
+            ("计划", profile.entries),
+            *((group.title, group.members) for group in profile.mod_groups),
+            *((f"未启用联锁 · {lock.title}", lock.members) for lock in profile.library_locks),
+        ]
+        for title, entries in parts:
             lines = [f"{title} · {len(entries)} 项"]
             lines.extend(f"{index:02d}  {self.owner.display_name(entry.reference, entry.name)}"
                          for index, entry in enumerate(entries, 1))

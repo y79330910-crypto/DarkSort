@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from dataclasses import asdict, replace
 from itertools import chain
 from pathlib import Path
 
 from darksort.mod_groups import MAX_GROUP_MEMBERS, MAX_MOD_GROUPS
 from darksort.models import (
+    LibraryLock,
     Mod,
     ModGroup,
     OrderRule,
@@ -25,7 +27,8 @@ from darksort.storage import atomic_json, read_json
 FORMAT = "darksort.profile"
 GROUPS_VERSION = 4
 PORTABLE_VERSION = 5
-VERSION = 6
+LOCKED_GROUPS_VERSION = 6
+VERSION = 7
 MAX_ENTRIES = 20000
 MAX_RULES = 20000
 MAX_PROFILE_BYTES = 8 * 1024 * 1024
@@ -42,6 +45,8 @@ def profile_dict(profile: Profile) -> dict:
         version = PORTABLE_VERSION
     if (any(group.locked for group in profile.mod_groups) or len(profile.mod_groups) > MAX_MOD_GROUPS
             or sum(len(group.members) for group in profile.mod_groups) > MAX_GROUP_MEMBERS):
+        version = LOCKED_GROUPS_VERSION
+    if profile.library_locks:
         version = VERSION
     payload = {
         "format": FORMAT,
@@ -58,6 +63,11 @@ def profile_dict(profile: Profile) -> dict:
         ]
     if profile.mod_groups:
         payload["mod_groups"] = [mod_group_dict(group) for group in profile.mod_groups]
+    if profile.library_locks:
+        payload["library_locks"] = [
+            {"id": lock.id, "title": lock.title, "members": [member.to_dict() for member in lock.members]}
+            for lock in profile.library_locks
+        ]
     return payload
 
 
@@ -119,14 +129,31 @@ def parse_profile(data: dict) -> Profile:
     )
     locks = parse_locks(data, entries, staged) if version >= 3 else []
     mod_groups = (
-        parse_mod_groups(data, allow_portable=version >= PORTABLE_VERSION, allow_locked=version >= VERSION)
+        parse_mod_groups(data, allow_portable=version >= PORTABLE_VERSION, allow_locked=version >= LOCKED_GROUPS_VERSION)
         if version >= GROUPS_VERSION else []
     )
     if staged:
         staged_ids = {entry.id for entry in staged}
         mod_groups.extend(groups_from_staging(profile_id, staged, locks, mod_groups))
         locks = [lock for lock in locks if lock.members[0] not in staged_ids]
-    return Profile(profile_id, name.strip(), entries, groups, rules, locks, mod_groups)
+    library_locks = parse_library_locks(data) if version >= VERSION else []
+    return Profile(profile_id, name.strip(), entries, groups, rules, locks, mod_groups, library_locks)
+
+
+def parse_library_locks(data):
+    locks, identities, member_ids = [], set(), set()
+    for item in profile_list(data, "library_locks", MAX_ENTRIES // 2):
+        identity, title = item.get("id"), item.get("title")
+        if not isinstance(identity, str) or str(uuid.UUID(identity)) != identity or identity in identities:
+            raise ValueError("可用联锁的标识无效或重复。")
+        if not isinstance(title, str) or not 0 < len(title.strip()) <= 120:
+            raise ValueError("联锁名称必须为 1–120 个字符。")
+        members = tuple(parse_entries(item.get("members"), member_ids, allow_portable=True))
+        if len(members) < 2:
+            raise ValueError("可用联锁至少需要两个成员。")
+        identities.add(identity)
+        locks.append(LibraryLock(title.strip(), members, identity))
+    return locks
 
 
 def groups_from_staging(profile_id, entries, locks, existing):
@@ -372,4 +399,22 @@ def resolve_entries(entries: list[ProfileEntry], mods: list[Mod]) -> list[Resolv
             mod = by_path.get((entry.source, path_key(entry.path))) if entry.path else None
             problem = "请手动匹配本机 Mod" if entry.portable_id else "原路径不可用，请手动定位"
             result.append(ResolvedEntry(entry, mod, "" if mod else problem))
+    return result
+
+
+def resolve_library_locks(locks: list[LibraryLock], mods: list[Mod]) -> dict[str, list[ResolvedEntry]]:
+    if not locks:
+        return {}
+    resolved = iter(resolve_entries([member for lock in locks for member in lock.members], mods))
+    result = {}
+    for lock in locks:
+        counts = Counter(member.reference for member in lock.members)
+        rows = []
+        for member in lock.members:
+            row = next(resolved)
+            if (row.mod and counts[member.reference] > 1
+                    and (not member.path or path_key(member.path) != path_key(row.mod.path))):
+                row = ResolvedEntry(member, None, "未找到联锁指定的安装，请手动匹配")
+            rows.append(row)
+        result[lock.id] = rows
     return result

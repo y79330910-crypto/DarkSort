@@ -21,13 +21,13 @@ from PySide6.QtWidgets import (
 
 from darksort.classification import Category
 from darksort.search import ModLocation, SearchRecord, search_text
+from darksort.settings import LIBRARY_ORDERS
 from darksort.ui.theme import icon
 from darksort.workshop import workshop_link_id
 
 ROLE = Qt.ItemDataRole.UserRole
 RESULT_LIMIT = 250
 FACETS = {"source": "来源", "category": "分类", "tag": "标签", "status": "状态"}
-BROWSE_ORDERS = (("name", "名称 ↑"), ("name_desc", "名称 ↓"), ("source", "来源"), ("category", "分类"))
 
 
 def plain_label(text: str, object_name: str = "muted") -> QLabel:
@@ -245,7 +245,7 @@ class ListSearchBar(QFrame):
             self.add_choices(menu, [("", "全部"), *self.options[facet]], selected,
                              lambda value, facet=facet: self.set_condition(facet, value))
         if self.side == "library":
-            self.add_choices(self.menu.addMenu("浏览排序"), BROWSE_ORDERS, self.order, self.set_order)
+            self.add_choices(self.menu.addMenu("浏览排序"), LIBRARY_ORDERS, self.order, self.set_order)
         self.menu.addSeparator()
         self.menu.addAction("清除本列筛选", self.clear_filters).setEnabled(self.filtering)
 

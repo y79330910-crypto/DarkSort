@@ -8,6 +8,8 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, replace
 
+from darksort.models import MAX_LOCAL_TITLE_BYTES
+
 MAGIC = b"\x01\xb1\x00\x00"
 HEADER = struct.Struct("<16I")
 OBJECT = struct.Struct("<iIII")
@@ -18,6 +20,7 @@ MAX_FIELDS = 100000
 MAX_NESTING = 96
 VALIDATED_REVISIONS = frozenset({28385})
 UGCS = "applied_ugcs_1_0"
+LOCAL_MOD_SOURCE = "mod_local_source"
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,8 @@ class SavedMod:
 
     @property
     def key(self) -> tuple[str, str]:
+        if self.source.casefold() == LOCAL_MOD_SOURCE:
+            return self.source, self.name
         return self.source.casefold(), self.name.casefold()
 
 
@@ -271,4 +276,10 @@ def supported_mod(mod: SavedMod) -> bool:
             mod.name.isascii() and mod.name.isdecimal() and len(mod.name) <= 20
             and 0 < int(mod.name) < 2**64 and str(int(mod.name)) == mod.name
         )
-    return mod.source == "mod_local_source"
+    return mod.source == LOCAL_MOD_SOURCE
+
+
+def supported_game_mod(mod: SavedMod) -> bool:
+    return supported_mod(mod) and (
+        mod.source != LOCAL_MOD_SOURCE or len(mod.name.encode("utf-8")) <= MAX_LOCAL_TITLE_BYTES
+    )

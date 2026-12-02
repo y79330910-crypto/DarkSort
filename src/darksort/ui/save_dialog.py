@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt, QUrl
+from PySide6.QtCore import QFile, QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,7 +28,6 @@ from darksort.adapters.saves import (
     SaveState,
     commit,
     discover_slots,
-    entries_from_slot,
     mods_for_slot,
     prepare_write,
     read_slot,
@@ -44,11 +44,13 @@ class SaveDialog(QDialog):
     def __init__(
         self, data_dir, steam_paths, game_roots, installed, resolved, parent=None, *,
         profile=None, initial_path=None, new_campaign=None, rule_marks=None,
+        backup_store=None, change_backup_directory=None,
     ):
         super().__init__(parent)
         self.setWindowTitle("DD1 存档管理")
         self.resize(960, 580)
-        self.backups = SaveBackups(data_dir)
+        self.backups = backup_store or SaveBackups(data_dir)
+        self.change_backup_directory = change_backup_directory
         self.history = ProfileHistory(data_dir)
         self.store = ProfileStore(data_dir)
         self.bindings = SaveBindings(data_dir)
@@ -237,7 +239,13 @@ class SaveDialog(QDialog):
         self.desired_title.setText(f"方案顺序 · {plan.name}" if plan else "DarkSort 计划顺序")
         if self.state:
             desired = resolve_entries(plan.entries, self.installed) if self.comparing_other() else self.resolved
-            difference = compare_slot(self.state, self.installed, desired)
+            try:
+                difference = compare_slot(self.state, self.installed, desired, game_roots=self.game_roots)
+            except OSError as exc:
+                self.difference.setText(f"无法读取本地 Mod 标识 · {exc}")
+                self.saved_view.clear()
+                self.desired_view.clear()
+                return
             self.saved_view.setPlainText("\n".join(difference.current) or "此档位的启用列表为空。")
             self.desired_view.setPlainText("\n".join(difference.desired) or "此方案为空。")
             summary = f"仅方案 {difference.plan_only}  ·  仅档位 {difference.slot_only}  ·  移位 {difference.moves}"
@@ -292,23 +300,27 @@ class SaveDialog(QDialog):
                 self.resolved, self.installed, self.game_roots, rules=profile_rules,
             )
             plan = prepare_write(self.state, desired)
+            difference = compare_slot(
+                self.state, self.installed, self.resolved, game_roots=self.game_roots,
+            )
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "无法准备方案", str(exc))
             return
         if plan.payload == self.state.raw:
             QMessageBox.information(self, "顺序一致", "档位中的启用列表已与当前方案一致。")
             return
-        previous_positions = {mod.key: pos for pos, mod in enumerate(self.state.mods, 1)}
-        selected_keys = {mod.key for mod in desired}
-        current_entries = entries_from_slot(self.state, self.installed)
         lines = [str(self.state.path), "", f"{len(self.state.mods)} 个 Mod → {len(desired)} 个 Mod", ""]
-        for index, (mod, row) in enumerate(zip(desired, self.resolved, strict=True), 1):
-            old = previous_positions.get(mod.key)
-            change = "加入" if old is None else f"{old:02d} → {index:02d}" if old != index else "原位"
+        for index, (row, old) in enumerate(zip(self.resolved, difference.previous_positions, strict=True), 1):
+            change = "加入" if old is None else f"{old + 1:02d} → {index:02d}" if old + 1 != index else "原位"
+            if old is not None and (repair := difference.slot_matches[old].repair):
+                before = json.dumps(self.state.mods[old].name, ensure_ascii=False)
+                after = json.dumps(repair.name, ensure_ascii=False)
+                change += f" · 修正标题 {before} → {after}"
             lines.append(f"{index:02d}  {row.entry.name}  ·  {change}")
-        for mod, entry in zip(self.state.mods, current_entries, strict=True):
-            if mod.key not in selected_keys:
-                lines.append(f"移除  {entry.name}")
+        matched_positions = set(difference.previous_positions)
+        for old, match in enumerate(difference.slot_matches):
+            if old not in matched_positions:
+                lines.append(f"移除  {match.entry.name}")
         if self.profile is not None and (profile_rules or self.profile.locks):
             rule_preview = preview_order(self.profile, self.resolved, **self.rule_marks)
             notices = [*rule_preview.blockers, *rule_preview.notices]
@@ -354,27 +366,28 @@ class SaveDialog(QDialog):
     def show_backups(self):
         if self.state is None:
             return
-        backups, errors = self.backups.list(self.state.path)
+        target = self.state.path
         dialog = QDialog(self)
         dialog.setWindowTitle(f"备份与恢复 · {self.state.path.parent.name}")
         dialog.resize(690, 410)
         layout = QVBoxLayout(dialog)
         items = QListWidget()
-        setup = "只可直接恢复到与备份记录匹配的档位版本。"
-        if not backups:
-            setup = "此档位暂时没有 DarkSort 备份。"
-        guide = QLabel(setup + (f"\n{len(errors)} 份备份清单无法读取。" if errors else ""))
+        guide = QLabel()
+        guide.setTextFormat(Qt.TextFormat.PlainText)
         guide.setWordWrap(True)
         layout.addWidget(guide)
-        for backup in backups:
-            stamp = backup.created.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-            item = QListWidgetItem(f"{stamp}  ·  {backup.reason}")
-            item.setToolTip(str(backup.directory))
-            item.setData(ROLE, backup)
-            items.addItem(item)
+        if self.change_backup_directory:
+            locations = QHBoxLayout()
+            choose = QPushButton("更改备份位置…")
+            reset = QPushButton("使用默认位置")
+            locations.addWidget(choose)
+            locations.addWidget(reset)
+            locations.addStretch(1)
+            layout.addLayout(locations)
         layout.addWidget(items)
         buttons = QDialogButtonBox()
         open_folder = buttons.addButton("打开备份目录", QDialogButtonBox.ButtonRole.ActionRole)
+        delete = buttons.addButton("删除所选…", QDialogButtonBox.ButtonRole.ActionRole)
         restore = buttons.addButton("恢复所选", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(dialog.accept)
@@ -384,12 +397,62 @@ class SaveDialog(QDialog):
             backup = item.data(ROLE) if item is not None else None
             restore.setEnabled(bool(backup and backup.after == self.state.digest))
             open_folder.setEnabled(backup is not None)
+            delete.setEnabled(backup is not None)
+
+        def refresh():
+            backups, errors = self.backups.list(target)
+            text = f"新备份保存到 {self.backups.root}\n可恢复与当前档位版本匹配的备份。"
+            if not backups:
+                text += "\n此档位暂时没有 DarkSort 备份。"
+            if errors:
+                text += f"\n{len(errors)} 份备份清单无法读取。"
+            guide.setText(text)
+            items.clear()
+            for backup in backups:
+                stamp = backup.created.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                item = QListWidgetItem(f"{stamp}  ·  {backup.reason}")
+                item.setToolTip(str(backup.directory))
+                item.setData(ROLE, backup)
+                items.addItem(item)
+            items.setCurrentRow(0 if backups else -1)
+            changed(items.currentItem())
+            if self.change_backup_directory:
+                reset.setEnabled(self.backups.root != self.backups.default_root)
+
+        def set_directory(directory):
+            try:
+                self.backups = self.change_backup_directory(directory)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(dialog, "无法更改备份位置", str(exc))
+            else:
+                refresh()
+
+        def choose_directory():
+            directory = QFileDialog.getExistingDirectory(dialog, "选择备份保存目录", str(self.backups.root))
+            if directory:
+                set_directory(directory)
+
+        def delete_backup():
+            backup = items.currentItem().data(ROLE)
+            stamp = backup.created.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            detail = f"档位 {target.parent.name}\n备份时间 {stamp}\n\n{backup.directory}"
+            if not confirmation_dialog(dialog, "删除所选备份", detail, "移到回收站"):
+                return
+            try:
+                directory = self.backups.directory_for_deletion(target, backup)
+                file = QFile(str(directory))
+                if not file.moveToTrash():
+                    raise OSError(file.errorString())
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(dialog, "无法删除备份", str(exc))
+            refresh()
 
         items.currentItemChanged.connect(changed)
-        if backups:
-            items.setCurrentRow(0)
-        else:
-            changed(None)
+        delete.clicked.connect(delete_backup)
+        if self.change_backup_directory:
+            choose.clicked.connect(choose_directory)
+            reset.clicked.connect(lambda: set_directory(""))
+        refresh()
         open_folder.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(items.currentItem().data(ROLE).directory)))
         )

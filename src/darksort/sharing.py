@@ -85,14 +85,19 @@ def portable_profile(profile: Profile) -> Profile:
     local_ids: dict[str, str] = {}
     entries = [portable_entry(entry, local_ids) for entry in profile.entries]
     groups = [portable_group(group, local_ids) for group in profile.mod_groups]
+    library_locks = [
+        replace(lock, members=tuple(portable_entry(entry, local_ids) for entry in lock.members))
+        for lock in profile.library_locks
+    ]
     rules = [replace(rule, first=portable_rule_target(rule.first, local_ids),
                      second=portable_rule_target(rule.second, local_ids)) for rule in profile.rules]
-    return replace(profile, entries=entries, mod_groups=groups, rules=rules)
+    return replace(profile, entries=entries, mod_groups=groups, rules=rules, library_locks=library_locks)
 
 
 def mod_checklist(profile: Profile) -> str:
     sections = [("计划顺序（顶部优先）", profile.entries)]
     sections.extend((f"分组 · {group.title}", group.members) for group in profile.mod_groups)
+    sections.extend((f"未启用联锁 · {lock.title}", lock.members) for lock in profile.library_locks)
     lines = [f"DarkSort · {profile.name}", "《暗黑地牢 1》Mod 清单", "",
              "可在 DarkSort 的「文件 → 导入分享包」中载入此包。",
              "创意工坊项目可按链接订阅。本地 Mod 在扫描后可以手动匹配。"]

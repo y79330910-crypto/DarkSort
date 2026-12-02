@@ -6,6 +6,9 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
+# The game's local name field holds 128 bytes including its terminating NUL.
+MAX_LOCAL_TITLE_BYTES = 127
+
 
 class Source(StrEnum):
     WORKSHOP = "workshop"
@@ -141,6 +144,13 @@ class ProfileLock:
 
 
 @dataclass(frozen=True)
+class LibraryLock:
+    title: str
+    members: tuple[ProfileEntry, ...]
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
+@dataclass(frozen=True)
 class OrderRule:
     first: str
     second: str
@@ -158,6 +168,7 @@ class Profile:
     rules: list[OrderRule] = field(default_factory=list)
     locks: list[ProfileLock] = field(default_factory=list)
     mod_groups: list[ModGroup] = field(default_factory=list)
+    library_locks: list[LibraryLock] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

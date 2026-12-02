@@ -1,3 +1,3 @@
 """DarkSort mod and save-slot management for Darkest Dungeon."""
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"

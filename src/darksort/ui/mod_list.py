@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_left, bisect_right
 
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QItemSelectionModel,
     QMimeData,
+    QModelIndex,
+    QPersistentModelIndex,
     QPoint,
     QRect,
     QSignalBlocker,
@@ -29,8 +32,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from darksort.locks import snap_boundary
+from darksort.locks import expand_selection, snap_boundary
 from darksort.ui.appearance import read_artwork
+from darksort.ui.drag_feedback import (
+    DragReturn,
+    DropCue,
+    DropLanding,
+    floating_row,
+    row_image,
+)
+from darksort.ui.drag_reflow import DragReflow
 from darksort.ui.theme import current_theme, paint_icon, problem_color
 
 MIME = "application/x-darksort-mod-selection"
@@ -134,7 +145,8 @@ class ModDelegate(QStyledItemDelegate):
         rect = option.rect
         theme = current_theme()
         if "group" in data:
-            self.paint_group(painter, rect, data, option.font)
+            self.paint_group(painter, rect, data, option.font,
+                             bool(option.state & QStyle.StateFlag.State_MouseOver))
             painter.restore()
             return
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
@@ -181,10 +193,14 @@ class ModDelegate(QStyledItemDelegate):
                 painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill)
             painter.drawRoundedRect(content.adjusted(4, 1, -4, -1), 6, 6)
-        if lock:
+        if lock and self.view.side == "profile":
             self.paint_lock(painter, content, index, lock, QColor(lock_color), pulse)
         elif selected:
             painter.fillRect(QRect(content.x() + 4, rect.y() + 5, 2, rect.height() - 10), QColor(theme.accent))
+        if option.state & QStyle.StateFlag.State_HasFocus:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(theme.accent), 1, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(content.adjusted(3, 1, -3, -1), 6, 6)
         group_colors = data.get("group_colors", ())
         top, height = rect.y() + 5, rect.height() - 10
         count = min(len(group_colors), height)
@@ -237,6 +253,8 @@ class ModDelegate(QStyledItemDelegate):
         elif data.get("warning"):
             paint_icon(painter, QRect(point.x() - 6, point.y() - 6, 12, 12), "warning",
                        QColor(problem_color("warning", theme)))
+        elif data.get("available_locked"):
+            paint_icon(painter, QRect(point.x() - 7, point.y() - 7, 14, 13), "link", QColor(lock_color))
         elif linked:
             paint_icon(painter, QRect(point.x() - 7, point.y() - 7, 14, 14), "link", QColor(relation_color))
         painter.restore()
@@ -285,7 +303,7 @@ class ModDelegate(QStyledItemDelegate):
         else:
             paint_icon(painter, rect.adjusted(5, 5, -5, -5), "brand", QColor(theme.dim))
 
-    def paint_group(self, painter, rect, data, font):
+    def paint_group(self, painter, rect, data, font, hovering):
         theme = current_theme()
         color = QColor(GROUP_COLORS[data.get("group_color", 0)])
         if not theme.dark:
@@ -293,8 +311,8 @@ class ModDelegate(QStyledItemDelegate):
         painter.fillRect(rect, QColor(theme.surface))
         rect = rect.adjusted(RELATION_GUTTER, 0, 0, 0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(theme.tint(color.name(), 0.27), 1))
-        painter.setBrush(theme.tint(color.name(), 0.16))
+        painter.setPen(QPen(theme.tint(color.name(), 0.42 if hovering else 0.27), 1))
+        painter.setBrush(theme.tint(color.name(), 0.22 if hovering else 0.16))
         painter.drawRoundedRect(rect.adjusted(4, 2, -4, -1), 5, 5)
         x, y = rect.left() + 14, rect.center().y()
         painter.setPen(QPen(color, 1.2))
@@ -337,13 +355,15 @@ class ModDelegate(QStyledItemDelegate):
 class GroupDragHandle(QToolButton):
     drag_state_changed = Signal(bool)
 
-    def __init__(self, profile_id, group_id, title, parent=None):
+    def __init__(self, profile_id, group_id, title, count, feedback, parent=None):
         super().__init__(parent)
         self.payload = {"side": "group", "profile_id": profile_id, "group_id": group_id}
         self.origin = None
         self.result = None
+        self.count = count
+        self.feedback = feedback
         self.setAccessibleName(f"拖动分组 {title}")
-        self.setToolTip("拖进计划整组启用，拖回可用整组停用")
+        self.setToolTip("在工作区拖动整组换位，拖进计划启用，拖回可用停用")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def mousePressEvent(self, event):
@@ -360,35 +380,118 @@ class GroupDragHandle(QToolButton):
                 or (event.position().toPoint() - self.origin).manhattanLength() < QApplication.startDragDistance()):
             super().mouseMoveEvent(event)
             return
+        pointer = self.mapToParent(self.origin)
         self.origin = self.result = None
         self.setDown(False)
         mime = QMimeData()
         mime.setData(MIME, json.dumps(self.payload).encode())
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.setPixmap(self.parentWidget().grab())
-        drag.setHotSpot(QPoint(self.x() + 10, self.y() + 10))
+        card, hotspot = floating_row(self, self.parentWidget().grab(), self.count, pointer)
+        drag.setPixmap(card)
+        drag.setHotSpot(hotspot)
+        self.feedback.stop()
         self.drag_state_changed.emit(True)
         try:
-            drag.exec(Qt.DropAction.MoveAction)
+            action = drag.exec(Qt.DropAction.MoveAction)
+            if action == Qt.DropAction.IgnoreAction:
+                header = self.parentWidget()
+                viewport = self.feedback.parentWidget()
+                self.feedback.play(card, QRect(header.mapTo(viewport, QPoint()), header.size()), hotspot)
         finally:
             self.drag_state_changed.emit(False)
         if self.result:
-            view, payload, boundary = self.result
-            QTimer.singleShot(0, view, lambda: view.dropped.emit(view.side, payload, boundary))
+            view, finish = self.result
+            QTimer.singleShot(0, view, finish)
+
+
+def drag_payload(event):
+    if not event.mimeData().hasFormat(MIME):
+        return {}
+    try:
+        data = json.loads(bytes(event.mimeData().data(MIME)))
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+class DragScroll:
+    def __init__(self, view, refresh):
+        self.view = view
+        self.refresh = refresh
+        self.point = QPoint()
+        self.step = 0
+        self.timer = QTimer(view, interval=25)
+        self.timer.timeout.connect(self.tick)
+        view.setAutoScroll(False)
+
+    def follow(self, point):
+        self.point = point
+        height = self.view.viewport().height()
+        margin = min(40, height // 4)
+        distance = point.y() - margin if point.y() < margin else max(0, point.y() - height + margin)
+        self.step = (1 if distance > 0 else -1) * (2 + abs(distance) // 3) if distance else 0
+        if self.step:
+            if not self.timer.isActive():
+                self.timer.start()
+        else:
+            self.stop()
+
+    def tick(self):
+        bar = self.view.verticalScrollBar()
+        previous = bar.value()
+        bar.setValue(previous + self.step)
+        if bar.value() != previous:
+            self.refresh(self.point)
+
+    def stop(self):
+        self.timer.stop()
 
 
 class GroupMemberTree(QTreeWidget):
     member_moved = Signal(str, str, str, bool)
+    group_moved = Signal(str, str, bool)
+    members_dropped = Signal(object, str)
     drag_state_changed = Signal(bool)
 
     def __init__(self):
         super().__init__(objectName="groupShelf")
         self.profile_id = ""
         self.dragged = None
-        self.drop_line = None
+        self.press_point = None
+        self.drop_source = None
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDropIndicatorShown(False)
+        self.drop_cue = DropCue(self.viewport())
+        self.drag_return = DragReturn(self.viewport())
+        self.reflow = DragReflow(self)
+        self.drop_landing = DropLanding(self.viewport())
+        self.drag_scroll = DragScroll(self, self.update_drop_feedback)
+        self.model().modelAboutToBeReset.connect(self.clear_drop)
+        self.model().modelAboutToBeReset.connect(self.drop_landing.stop)
+        self.verticalScrollBar().valueChanged.connect(self.drop_landing.stop)
+
+    def drag_row_image(self, item):
+        return row_image(self, item, self.indexFromItem(item))
+
+    def mousePressEvent(self, event):
+        self.drop_landing.stop()
+        if event.button() == Qt.MouseButton.RightButton:
+            item = self.itemAt(event.position().toPoint())
+            if item and item.parent() and not item.isSelected():
+                self.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.press_point = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self.press_point = None
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def startDrag(self, _actions):
         item = self.currentItem()
@@ -409,67 +512,175 @@ class GroupMemberTree(QTreeWidget):
         mime.setData(MIME, json.dumps(payload).encode())
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.setPixmap(self.viewport().grab(self.visualItemRect(item)))
+        rect = self.visualItemRect(item)
+        point = self.press_point - rect.topLeft() if self.press_point is not None else None
+        card, hotspot = floating_row(
+            self, self.drag_row_image(item), len(members), point, title=item.data(0, ROLE).name,
+        )
+        drag.setPixmap(card)
+        drag.setHotSpot(hotspot)
+        self.drag_return.stop()
+        self.press_point = None
+        origin = QPersistentModelIndex(self.indexFromItem(item))
         self.drag_state_changed.emit(True)
         try:
-            drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction, Qt.DropAction.MoveAction)
+            action = drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction,
+                               Qt.DropAction.MoveAction)
+            if action == Qt.DropAction.IgnoreAction and origin.isValid():
+                self.drag_return.play(card, self.visualRect(QModelIndex(origin)), hotspot)
         finally:
             self.dragged = None
-            self.drop_line = None
-            self.viewport().update()
+            self.clear_drop()
             self.drag_state_changed.emit(False)
 
+    def accepts_drag(self, source, payload):
+        return bool(payload) and (
+            (source is self and self.dragged is not None)
+            or (isinstance(source, GroupDragHandle) and payload.get("profile_id") == self.profile_id
+                and isinstance(payload.get("group_id"), str))
+            or (isinstance(source, ModList) and payload.get("side") == source.side)
+        )
+
     def dragEnterEvent(self, event):
-        if self.dragged and event.source() is self:
+        source, payload = event.source(), drag_payload(event)
+        if self.accepts_drag(source, payload):
+            self.drop_source = source
+            self.drop_landing.stop()
+            if source is self or isinstance(source, GroupDragHandle):
+                self.begin_reflow(source, payload)
+            self.update_drop_feedback(event.position().toPoint())
             event.acceptProposedAction()
         else:
+            self.clear_drop()
             event.ignore()
 
-    def member_at_drop(self, event):
-        point = event.position().toPoint()
+    def begin_reflow(self, source, payload):
+        rows = []
+        item = self.topLevelItem(0)
+        while item is not None:
+            rows.append(item)
+            item = self.itemBelow(item)
+        removed = []
+        for index, item in enumerate(rows):
+            parent = item.parent()
+            if source is self:
+                if (parent and parent.data(0, ROLE) == self.dragged[0]
+                        and item.data(0, ROLE).entry.id == self.dragged[1]):
+                    removed.append(index)
+            elif (parent or item).data(0, ROLE) == payload["group_id"]:
+                removed.append(index)
+        height = sum(self.visualItemRect(rows[index]).height() for index in removed)
+        if 0 < height <= self.viewport().height() * 0.6:
+            self.reflow.begin(rows, removed, ROW_HEIGHT)
+
+    def drop_target(self, point):
+        if not self.reflow.isHidden():
+            item, below, inside_gap = self.reflow.hit(point.y())
+            if inside_gap:
+                return self.reflow.destination
+        else:
+            item = self.itemAt(point)
+            below = item is not None and point.y() > self.visualItemRect(item).center().y()
+        if not item:
+            return None
+        if self.drop_source is self:
+            if self.dragged and item.parent() and item.parent().data(0, ROLE) == self.dragged[0]:
+                return item, below
+            return None
+        child = item.parent()
+        group = child or item
+        return group, bool(child) or below
+
+    def update_drop_feedback(self, point):
+        target = self.drop_target(point)
+        if isinstance(self.drop_source, ModList):
+            if target:
+                rect = self.visualItemRect(target[0])
+                if rect.intersected(self.viewport().rect()).height() < 20:
+                    rect = self.visualItemRect(self.itemAt(point))
+                self.drop_cue.target(rect, "加入此组")
+            else:
+                y = min(point.y(), max(0, self.viewport().height() - 30))
+                self.drop_cue.target(QRect(0, y, self.viewport().width(), 30), "新建分组")
+            return True
+        if target:
+            item, below = target
+            if (below and isinstance(self.drop_source, GroupDragHandle)
+                    and item.isExpanded() and item.childCount()):
+                item = item.child(item.childCount() - 1)
+            if self.reflow.gap and id(item) in self.reflow.indices:
+                self.drop_cue.hide()
+                self.reflow.move_gap(self.reflow.indices[id(item)] + int(below), target)
+                return True
+            rect = self.visualItemRect(item)
+            self.drop_cue.insertion(rect.bottom() + 1 if below else rect.top())
+            return True
         item = self.itemAt(point)
-        if (self.dragged and event.source() is self and item and item.parent()
-                and item.parent().data(0, ROLE) == self.dragged[0]):
-            return item, point.y() > self.visualItemRect(item).center().y()
-        return None, False
+        self.reflow.hide()
+        if self.drop_source is self and item is not None:
+            self.drop_cue.target(self.visualItemRect(item), "仅可在组内调序", rejected=True)
+        else:
+            self.drop_cue.hide()
+        return False
 
     def dragMoveEvent(self, event):
-        super().dragMoveEvent(event)
-        item, below = self.member_at_drop(event)
-        self.drop_line = None
-        if item:
-            rect = self.visualItemRect(item)
-            self.drop_line = rect.bottom() if below else rect.top()
+        point = event.position().toPoint()
+        if self.drop_source is not None and self.update_drop_feedback(point):
+            self.drag_scroll.follow(point)
             event.acceptProposedAction()
         else:
+            self.drag_scroll.stop()
             event.ignore()
-        self.viewport().update()
 
     def dragLeaveEvent(self, event):
-        self.drop_line = None
-        self.viewport().update()
+        self.clear_drop()
         super().dragLeaveEvent(event)
 
+    def clear_drop(self):
+        self.drag_scroll.stop()
+        self.drop_source = None
+        self.reflow.clear()
+        self.drop_cue.hide()
+
+    def land_on(self, group_id, member_id=None):
+        for index in range(self.topLevelItemCount()):
+            group = self.topLevelItem(index)
+            if group.data(0, ROLE) != group_id:
+                continue
+            item = group
+            if member_id is not None and group.isExpanded():
+                item = next((group.child(row) for row in range(group.childCount())
+                             if group.child(row).data(0, ROLE).entry.id == member_id), group)
+            rect = self.visualItemRect(item)
+            if rect.intersects(self.viewport().rect()):
+                self.drop_landing.play(rect, self.drag_row_image(item))
+            return
+
     def dropEvent(self, event):
-        item, below = self.member_at_drop(event)
-        self.drop_line = None
-        self.viewport().update()
-        if not item:
+        source, payload = event.source(), drag_payload(event)
+        if not self.accepts_drag(source, payload):
+            self.clear_drop()
             event.ignore()
             return
-        group_id, member_id = self.dragged
-        target_id = item.data(0, ROLE).entry.id
-        QTimer.singleShot(0, self, lambda: self.member_moved.emit(group_id, member_id, target_id, below))
+        self.drop_source = source
+        target = self.drop_target(event.position().toPoint())
+        self.clear_drop()
+        if isinstance(source, ModList):
+            identity = target[0].data(0, ROLE) if target else ""
+            QTimer.singleShot(0, self, lambda: self.members_dropped.emit(payload, identity))
+        elif target and isinstance(source, GroupDragHandle):
+            item, below = target
+            identity = item.data(0, ROLE)
+            source.result = self, lambda: self.group_moved.emit(payload["group_id"], identity, below)
+        elif target and source is self:
+            item, below = target
+            group_id, member_id = self.dragged
+            target_id = item.data(0, ROLE).entry.id
+            QTimer.singleShot(0, self, lambda: self.member_moved.emit(group_id, member_id, target_id, below))
+        else:
+            event.ignore()
+            return
         event.acceptProposedAction()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.drop_line is not None:
-            painter = QPainter(self.viewport())
-            painter.setPen(QPen(QColor(current_theme().accent), 2))
-            painter.drawLine(0, self.drop_line, self.viewport().width(), self.drop_line)
-            painter.end()
-
 
 class ModList(QListWidget):
     dropped = Signal(str, object, int)
@@ -480,10 +691,13 @@ class ModList(QListWidget):
     def __init__(self, side: str, parent=None):
         super().__init__(parent)
         self.side = side
+        self.profile_id = ""
         self.total_entries = 0
-        self.drop_line = None
-        self.drop_highlight = False
+        self.drop_anchor = None
+        self.drag_values = ()
+        self.press_point = None
         self.reorder_blocked = False
+        self.manual_order = False
         self.search_marks = set()
         self.current_match = None
         self.detail_mark = None
@@ -516,6 +730,40 @@ class ModList(QListWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setUniformItemSizes(side == "library")
         self.setItemDelegate(ModDelegate(self))
+        self.drop_cue = DropCue(self.viewport())
+        self.drag_return = DragReturn(self.viewport())
+        self.reflow = DragReflow(self)
+        self.drop_landing = DropLanding(self.viewport())
+        self.verticalScrollBar().valueChanged.connect(self.drop_landing.stop)
+        self.model().modelAboutToBeReset.connect(self.drop_landing.stop)
+        self.drag_scroll = DragScroll(self, self.update_drop_position)
+        self.model().modelAboutToBeReset.connect(self.clear_drop_line)
+
+    def drag_row_image(self, item):
+        return row_image(self, item, self.indexFromItem(item))
+
+    @staticmethod
+    def row_identity(item):
+        row = item.data(ROLE)
+        return row.get("entry_id") or row.get("group") or row["value"]
+
+    def scroll_anchor(self):
+        if self.drop_anchor is not None:
+            return self.drop_anchor
+        item = self.itemAt(QPoint(3, 1))
+        return (self.row_identity(item), self.visualItemRect(item).top()) if item else None
+
+    def restore_scroll(self, value, anchor):
+        self.doItemsLayout()
+        bar = self.verticalScrollBar()
+        bar.setValue(value)
+        if anchor:
+            identity, offset = anchor
+            for index in range(self.count()):
+                item = self.item(index)
+                if self.row_identity(item) == identity:
+                    bar.setValue(bar.value() + self.visualItemRect(item).top() - offset)
+                    break
 
     def flash_lock(self, identity):
         self.pulsing_lock = identity
@@ -527,25 +775,56 @@ class ModList(QListWidget):
         self.lock_strength = float(value)
         self.viewport().update()
 
-    def startDrag(self, supported_actions):
-        rows = [item.data(ROLE) for item in sorted(self.selectedItems(), key=self.row)]
-        if not rows:
+    def startDrag(self, _supported_actions):
+        self.drop_landing.stop()
+        items = sorted(self.selectedItems(), key=self.row)
+        if not items:
             return
+        lead = self.currentItem()
+        if lead not in items:
+            lead = items[0]
+        origin = QPersistentModelIndex(self.indexFromItem(lead))
+        rows = [item.data(ROLE) for item in items]
         payload = {
             "side": self.side,
+            "profile_id": self.profile_id,
             "values": [row["value"] for row in rows],
             "references": [row["reference"] for row in rows if "reference" in row],
         }
+        if self.side == "profile":
+            payload["entry_ids"] = [row["entry_id"] for row in rows if "entry_id" in row]
         mime = QMimeData()
         mime.setData(MIME, json.dumps(payload).encode())
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction, Qt.DropAction.MoveAction)
+        rect = self.visualItemRect(lead)
+        content = self.drag_row_image(lead)
+        point = self.press_point - rect.topLeft() if self.press_point is not None else None
+        count = len(set(payload["values"]) | self.lock_selection) if self.side == "library" else len(rows)
+        card, hotspot = floating_row(self, content, count, point, title=lead.data(ROLE)["name"])
+        drag.setPixmap(card)
+        drag.setHotSpot(hotspot)
+        self.drag_return.stop()
+        self.drag_values = tuple(self.item_position(item) for item in items)
+        self.press_point = None
+        try:
+            action = drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction,
+                               Qt.DropAction.MoveAction)
+        finally:
+            self.clear_drop_line()
+            self.drag_values = ()
+        if action == Qt.DropAction.IgnoreAction and origin.isValid():
+            self.drag_return.play(card, self.visualRect(QModelIndex(origin)), hotspot)
 
     def dragEnterEvent(self, event):
+        self.drop_landing.stop()
         if self.accepts_drag(event):
+            if self.side == "profile" or self.manual_order:
+                self.begin_reflow(event.source())
+            self.update_drop_position(event.position().toPoint())
             event.acceptProposedAction()
         else:
+            self.clear_drop_line()
             event.ignore()
 
     def dragMoveEvent(self, event):
@@ -553,34 +832,95 @@ class ModList(QListWidget):
             self.clear_drop_line()
             event.ignore()
             return
-        super().dragMoveEvent(event)
-        item = self.itemAt(event.position().toPoint())
-        self.drop_line = None
-        self.drop_highlight = isinstance(event.source(), (GroupDragHandle, GroupMemberTree))
-        if self.side == "profile" and item:
-            rect = self.visualItemRect(item)
-            below = event.position().y() > rect.center().y()
-            raw = self.boundary_at(item, below)
-            boundary = snap_boundary(self.units, raw)
-            self.drop_line = rect.bottom() if below else rect.top()
-            if raw != boundary:
-                self.drop_line = self.line_for_boundary(boundary)
-        elif self.side == "profile" and self.drop_highlight:
-            self.drop_line = self.line_for_boundary(self.total_entries)
-        self.viewport().update()
+        point = event.position().toPoint()
+        if self.side == "profile" or self.manual_order:
+            self.drag_scroll.follow(point)
+        self.update_drop_position(point)
         event.acceptProposedAction()
+
+    def begin_reflow(self, source):
+        selected, gap = set(), ROW_HEIGHT
+        if source is self or (self.manual_order and isinstance(source, ModList)):
+            if not source.drag_values:
+                return
+            positions = expand_selection(source.units, source.drag_values) if source.units else source.drag_values
+            selected = set(positions) if source is self else set()
+            height = len(positions) * ROW_HEIGHT
+            if height > self.viewport().height() * 0.6:
+                return
+            if self.manual_order:
+                gap = height
+        rows = [self.item(index) for index in range(self.count())]
+        removed = []
+        for value in selected:
+            index = self.row_for_boundary(value)
+            while index < len(rows) and self.item_position(rows[index]) == value:
+                removed.append(index)
+                index += 1
+        self.reflow.begin(rows, removed, gap)
+
+    def drop_position(self, point):
+        if self.reflow and not self.reflow.isHidden():
+            item, below, inside_gap = self.reflow.hit(point.y())
+            if inside_gap:
+                return None, self.reflow.destination, None
+        else:
+            item = self.itemAt(point)
+            below = item is not None and point.y() > self.visualItemRect(item).center().y()
+        if item is None:
+            boundary = self.item_position(self.item(self.count() - 1)) + 1 if self.manual_order and self.count() else (
+                self.total_entries
+            )
+            boundary = self.snapped_boundary(boundary)
+            return None, boundary, self.line_for_boundary(boundary)
+        rect = self.visualItemRect(item)
+        raw = self.boundary_at(item, below)
+        boundary = self.snapped_boundary(raw)
+        if raw != boundary:
+            return item, boundary, self.line_for_boundary(boundary)
+        return item, boundary, rect.bottom() + 1 if below else rect.top()
+
+    def snapped_boundary(self, boundary):
+        # Move units are sorted and disjoint. Only the preceding unit can contain this boundary.
+        next_unit = bisect_right(self.units, boundary, key=lambda unit: unit.start)
+        return snap_boundary(self.units[max(0, next_unit - 1):next_unit], boundary)
+
+    def update_drop_position(self, point):
+        if self.side == "profile" or self.manual_order:
+            _, boundary, line = self.drop_position(point)
+            if self.reflow.gap:
+                self.drop_cue.hide()
+                self.reflow.move_gap(self.row_for_boundary(boundary), boundary)
+            elif line is not None:
+                self.drop_cue.insertion(line)
+            else:
+                title = "放在这里" if self.manual_order else "加入计划"
+                self.drop_cue.target(QRect(0, 2, self.viewport().width(), 30), title)
+        else:
+            self.drop_cue.target(QRect(0, 2, self.viewport().width(), 30), "移出计划")
 
     def accepts_drag(self, event):
         source = event.source()
         return (not self.reorder_blocked and event.mimeData().hasFormat(MIME)
                 and isinstance(source, (ModList, GroupDragHandle, GroupMemberTree))
-                and not (self.side == "library" and isinstance(source, GroupMemberTree) and source.dragged is None))
+                and (self.side != "library" or source is not self or self.manual_order))
 
     def clear_drop_line(self):
-        if self.drop_line is not None or self.drop_highlight:
-            self.drop_line = None
-            self.drop_highlight = False
-            self.viewport().update()
+        self.drag_scroll.stop()
+        self.reflow.clear()
+        self.drop_cue.hide()
+
+    def land_at(self, position):
+        index = self.row_for_boundary(position)
+        item = self.item(index)
+        if item is not None and "group" in item.data(ROLE):
+            item = self.item(index + 1)
+        if item is not None and self.item_position(item) == position:
+            self.land_item(item)
+
+    def land_item(self, item):
+        if item is not None and self.visualItemRect(item).intersects(self.viewport().rect()):
+            self.drop_landing.play(self.visualItemRect(item), self.drag_row_image(item))
 
     def dragLeaveEvent(self, event):
         self.clear_drop_line()
@@ -590,16 +930,6 @@ class ModList(QListWidget):
         super().paintEvent(event)
         if self.side == "profile":
             self.paint_relationships()
-        if self.drop_line is not None or self.drop_highlight:
-            painter = QPainter(self.viewport())
-            theme = current_theme()
-            if self.drop_highlight:
-                painter.setPen(QPen(theme.tint(theme.accent, 0.64), 1.5))
-                painter.drawRoundedRect(self.viewport().rect().adjusted(1, 1, -2, -2), 6, 6)
-            if self.drop_line is not None:
-                painter.setPen(QPen(QColor(theme.accent), 2))
-                painter.drawLine(2, self.drop_line, self.viewport().width() - 2, self.drop_line)
-            painter.end()
 
     def set_relationships(self, anchor, edges):
         self.relationship_anchor = anchor
@@ -724,11 +1054,13 @@ class ModList(QListWidget):
         event.accept()
 
     def mousePressEvent(self, event):
+        self.drop_landing.stop()
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
             return
         point = event.position().toPoint()
         if event.button() == Qt.MouseButton.LeftButton:
+            self.press_point = point
             if hit := self.problem_at(point):
                 self.pressed_problem = hit[0]
             elif hit := self.relationship_at(point):
@@ -749,6 +1081,7 @@ class ModList(QListWidget):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        self.press_point = None
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
             return
@@ -774,7 +1107,10 @@ class ModList(QListWidget):
 
     def mouseMoveEvent(self, event):
         point = event.position().toPoint()
-        cursor = Qt.CursorShape.PointingHandCursor if self.problem_at(point) else Qt.CursorShape.ArrowCursor
+        item = self.itemAt(point)
+        interactive = self.problem_at(point) or (item and "group" in item.data(ROLE)
+                                                 and not self.reorder_blocked)
+        cursor = Qt.CursorShape.PointingHandCursor if interactive else Qt.CursorShape.ArrowCursor
         self.viewport().setCursor(cursor)
         super().mouseMoveEvent(event)
 
@@ -789,40 +1125,67 @@ class ModList(QListWidget):
         return super().viewportEvent(event)
 
     def dropEvent(self, event):
-        self.clear_drop_line()
         if not self.accepts_drag(event):
+            self.clear_drop_line()
             event.ignore()
             return
         try:
-            payload = json.loads(bytes(event.mimeData().data(MIME)))
-            item = self.itemAt(event.position().toPoint())
+            payload = drag_payload(event)
+            if not payload:
+                self.clear_drop_line()
+                event.ignore()
+                return
             boundary = 0
-            if self.side == "profile":
-                boundary = self.total_entries
+            anchor = None
+            if self.side == "profile" or self.manual_order:
+                item, boundary, _ = self.drop_position(event.position().toPoint())
+                if not self.reflow.isHidden():
+                    item, top = self.reflow.anchor()
+                else:
+                    top = self.visualItemRect(item).top() if item is not None else 0
                 if item:
-                    below = event.position().y() > self.visualItemRect(item).center().y()
-                    boundary = snap_boundary(self.units, self.boundary_at(item, below))
+                    identity = self.row_identity(item)
+                    if identity not in payload.get("entry_ids", ()) and identity not in payload.get("values", ()):
+                        anchor = identity, top
+            self.clear_drop_line()
+
+            def finish():
+                self.drop_anchor = anchor
+                try:
+                    self.dropped.emit(self.side, payload, boundary)
+                finally:
+                    self.drop_anchor = None
+
             source = event.source()
             if isinstance(source, GroupDragHandle):
-                source.result = (self, payload, boundary)
-            elif isinstance(source, GroupMemberTree):
-                QTimer.singleShot(0, self, lambda: self.dropped.emit(self.side, payload, boundary))
+                source.result = self, finish
             else:
-                self.dropped.emit(self.side, payload, boundary)
+                QTimer.singleShot(0, self, finish)
             event.acceptProposedAction()
         except (ValueError, KeyError, TypeError):
+            self.clear_drop_line()
             event.ignore()
 
     @staticmethod
-    def boundary_at(item, below):
+    def item_position(item):
         data = item.data(ROLE)
-        return data["value"] + int(below and "group" not in data)
+        return data.get("position", data["value"])
+
+    @classmethod
+    def boundary_at(cls, item, below):
+        data = item.data(ROLE)
+        if below and "group" in data:
+            return data.get("collapsed_end", data["value"])
+        return cls.item_position(item) + int(below)
 
     def line_for_boundary(self, boundary):
-        for index in range(self.count()):
-            item = self.item(index)
-            if item.data(ROLE)["value"] == boundary:
-                return self.visualItemRect(item).top()
-        if self.count():
-            return self.visualItemRect(self.item(self.count() - 1)).bottom()
+        count = self.count()
+        index = self.row_for_boundary(boundary)
+        if index < count:
+            return self.visualItemRect(self.item(index)).top()
+        if count:
+            return self.visualItemRect(self.item(count - 1)).bottom() + 1
         return None
+
+    def row_for_boundary(self, boundary):
+        return bisect_left(range(self.count()), boundary, key=lambda row: self.item_position(self.item(row)))

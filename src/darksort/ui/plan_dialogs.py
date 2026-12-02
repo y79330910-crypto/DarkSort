@@ -45,12 +45,14 @@ def text_view(text: str = "") -> QPlainTextEdit:
     return view
 
 
-def confirmation_dialog(parent, title: str, text: str, action: str = "") -> bool:
+def confirmation_dialog(parent, title: str, text: str, action: str = "", *, option=None) -> bool:
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(720, 470)
     layout = QVBoxLayout(dialog)
     layout.addWidget(text_view(text))
+    if option is not None:
+        layout.addWidget(option)
     buttons = QDialogButtonBox()
     if action:
         accept = buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
@@ -238,6 +240,8 @@ class HistoryDialog(QDialog):
             notes.append("排序规则有变化")
         if self.profile.locks != snapshot.profile.locks:
             notes.append(f"联锁 {len(self.profile.locks)} → {len(snapshot.profile.locks)} 组有变化")
+        if self.profile.library_locks != snapshot.profile.library_locks:
+            notes.append(f"可用联锁 {len(self.profile.library_locks)} → {len(snapshot.profile.library_locks)} 组有变化")
         notes.append("按相同 Mod 对齐。顺延条目的相对顺序一致。")
         self.diff_notes.setText(" · ".join(notes))
         self.render_diff()

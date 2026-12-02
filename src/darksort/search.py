@@ -6,13 +6,19 @@ def search_text(value: str) -> str:
     return " ".join(normalize("NFKC", value).casefold().split())
 
 
-def unique_title(original: str, existing, *, limit: int = 120) -> str:
+def unique_title(original: str, existing, *, limit: int = 120, utf8_limit: int | None = None) -> str:
+    def fit(suffix: str) -> str:
+        prefix = original[:limit - len(suffix)]
+        if utf8_limit is not None:
+            prefix = prefix.encode("utf-8")[:utf8_limit - len(suffix)].decode("utf-8", errors="ignore")
+        return prefix.rstrip() + suffix
+
     taken = {search_text(title) for title in existing}
-    title = original
+    title = original if utf8_limit is None else fit("")
     number = 2
     while search_text(title) in taken:
         suffix = f" ({number})"
-        title = original[:limit - len(suffix)].rstrip() + suffix
+        title = fit(suffix)
         number += 1
     return title
 

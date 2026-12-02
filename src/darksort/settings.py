@@ -6,6 +6,8 @@ from pathlib import Path
 from darksort.storage import atomic_json, read_json
 
 DEFAULT_THEME = "nightfall"
+LIBRARY_ORDERS = (("name", "名称 ↑"), ("name_desc", "名称 ↓"), ("source", "来源"), ("category", "分类"),
+                  ("manual", "手动排序"))
 MAX_SETTINGS_BYTES = 64 * 1024 * 1024
 MAX_MOD_NOTE = 500
 MARK_COLORS = (
@@ -42,6 +44,10 @@ class Settings:
     mod_menu_items: dict[str, list[str]] = field(default_factory=dict)
     campaign_launch_options: dict[str, dict[str, str]] = field(default_factory=dict)
     game_launch_mode: str = "campaign"
+    save_backup_directory: str = ""
+    previous_backup_directories: list[str] = field(default_factory=list)
+    library_sort: str = "name"
+    library_order: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, data_dir: Path) -> Settings:
@@ -49,10 +55,10 @@ class Settings:
         if not file.exists():
             return cls()
         data = read_json(file, max_bytes=MAX_SETTINGS_BYTES)
-        for key in ("game_path", "last_profile", "theme"):
+        for key in ("game_path", "last_profile", "theme", "save_backup_directory"):
             if key in data and not isinstance(data[key], str):
                 raise ValueError(f"设置字段 {key} 无效。")
-        for key in ("steam_paths", "workshop_paths", "local_paths", "excluded_paths"):
+        for key in ("steam_paths", "workshop_paths", "local_paths", "excluded_paths", "previous_backup_directories"):
             value = data.get(key, [])
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 raise ValueError(f"设置字段 {key} 无效。")
@@ -90,6 +96,13 @@ class Settings:
         } if isinstance(campaign_options, dict) else {}
         if data.get("game_launch_mode") not in ("campaign", "direct"):
             data.pop("game_launch_mode", None)
+        if data.get("library_sort") not in tuple(key for key, _ in LIBRARY_ORDERS):
+            data.pop("library_sort", None)
+        manual_order = data.get("library_order")
+        if isinstance(manual_order, list) and all(isinstance(key, str) for key in manual_order):
+            data["library_order"] = list(dict.fromkeys(manual_order))
+        else:
+            data.pop("library_order", None)
         ignored = data.get("ignored_problems", {})
         if not isinstance(ignored, dict) or any(
             not isinstance(keys, list) or any(

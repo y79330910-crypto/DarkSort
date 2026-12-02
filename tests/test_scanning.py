@@ -4,7 +4,8 @@ import sqlite3
 import pytest
 import vdf
 
-from darksort.models import ProfileEntry, ScanRoot, Source
+from darksort.local_mods import copy_workshop_to_local, create_blank
+from darksort.models import MAX_LOCAL_TITLE_BYTES, ProfileEntry, ScanRoot, Source
 from darksort.profiles import ProfileStore
 from darksort.scanning.discovery import discover
 from darksort.scanning.metadata import parse_mod
@@ -65,6 +66,51 @@ def test_local_mod_without_workshop_id_can_be_saved(tmp_path, metadata):
     store = ProfileStore(tmp_path / "data")
     profile = store.new("Local", [ProfileEntry.from_mod(mod)])
     assert store.load(profile.id).entries[0].workshop_id is None
+
+
+def test_legacy_scan_cache_reloads_the_original_title(tmp_path):
+    root = tmp_path / "mods"
+    folder = root / "Different folder"
+    project(folder, "<project><Title> 中文 &amp; 测试 </Title></project>")
+    roots = [ScanRoot(root, Source.LOCAL)]
+    cache = tmp_path / "cache.sqlite3"
+    original = scan(roots, cache).mods[0]
+    with sqlite3.connect(cache) as db:
+        signature, payload = db.execute("SELECT signature, payload FROM mod_cache").fetchone()
+        old = json.loads(payload)
+        old["project_title"] = original.name
+        db.execute("UPDATE mod_cache SET signature=?, payload=?", ("4" + signature[1:], json.dumps(old)))
+    result = scan(roots, cache)
+    [updated] = result.mods
+    assert result.cache_hits == 0 and updated.key == original.key
+    assert updated.project_title == " 中文 & 测试 " and updated.name == "中文 & 测试"
+    assert scan(roots, cache).cache_hits == 1
+
+
+def test_generated_local_titles_fit_the_game_byte_limit(tmp_path):
+    parent = tmp_path / "game" / "mods"
+    with pytest.raises(ValueError, match="127 个 UTF-8 字节"):
+        create_blank(parent, "中" * 43)
+    assert not parent.exists()
+    assert create_blank(tmp_path / "tools", "中" * 43, manual=True).is_dir()
+    title = "中" * 42 + "&"
+    blank = create_blank(parent, title)
+    assert "&amp;" in (blank / "project.xml").read_text(encoding="utf-8")
+    assert parse_mod(blank, Source.LOCAL).project_title == title
+    source = tmp_path / "workshop" / "123456"
+    project(source, f"<project><Title>{'中' * 42}&amp; 很长的标题</Title></project>")
+    copy = copy_workshop_to_local(parse_mod(source, Source.WORKSHOP), parent)
+    local = parse_mod(copy, Source.LOCAL)
+    assert local.project_title.endswith(" (2)")
+    assert len(local.project_title.encode("utf-8")) <= MAX_LOCAL_TITLE_BYTES
+
+    # An existing long title can be truncated to a valid title by the game.
+    long_prefix = "长" * 42 + "X"
+    project(parent / "long", f"<project><Title>{long_prefix}的已有模组</Title></project>")
+    conflict = tmp_path / "second-workshop" / "54321"
+    project(conflict, f"<project><Title>{long_prefix}的新增副本</Title></project>")
+    new_copy = copy_workshop_to_local(parse_mod(conflict, Source.WORKSHOP), parent)
+    assert parse_mod(new_copy, Source.LOCAL).project_title.endswith(" (2)")
 
 
 def test_preview_cannot_escape_mod_folder(tmp_path):

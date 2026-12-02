@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import pytest
 
 from darksort.adapters import saves
 from darksort.adapters.dson import UGCS, DsonDocument, DsonField, SavedMod
-from darksort.models import OrderRule, ProfileEntry, ProfileLock, Source
+from darksort.models import OrderRule, ProfileEntry, ProfileLock, ScanRoot, Source
 from darksort.profiles import resolve_entries
+from darksort.save_bindings import compare_slot
 from darksort.scanning.metadata import parse_mod
+from darksort.scanning.scanner import scan
 
 WORKSHOP = SavedMod("1234567890", "Steam")
 LOCAL = SavedMod("本地标题", "mod_local_source")
@@ -36,6 +39,14 @@ def make_target(tmp_path, data):
     target.parent.mkdir()
     target.write_bytes(data)
     return target
+
+
+def local_mod(game, directory, title):
+    folder = game / "mods" / directory
+    folder.mkdir(parents=True)
+    project = folder / "project.xml"
+    project.write_text(f"<project><Title>{escape(title)}</Title></project>", encoding="utf-8")
+    return parse_mod(folder, Source.LOCAL)
 
 
 @pytest.mark.parametrize("target_mods", [(LOCAL, WORKSHOP), (), (WORKSHOP,)])
@@ -81,14 +92,123 @@ def test_native_fresh_campaign_json_is_readable_as_an_empty_mod_list(tmp_path):
 
 def test_local_mapping_requires_an_installed_game_mod_and_uses_xml_title(tmp_path):
     game = tmp_path / "Game"
-    folder = game / "mods" / "different-directory-name"
-    folder.mkdir(parents=True)
-    (folder / "project.xml").write_text("<project><Title>本地标题</Title></project>", encoding="utf-8")
-    mod = parse_mod(folder, Source.LOCAL)
+    mod = local_mod(game, "different-directory-name", " 本地标题 & 补丁 ")
+    assert mod.name == "本地标题 & 补丁"
     resolved = resolve_entries([ProfileEntry.from_mod(mod)], [mod])
-    assert saves.mods_for_slot(resolved, [mod], [game]) == (LOCAL,)
-    with pytest.raises(ValueError, match="不唯一"):
+    assert saves.mods_for_slot(resolved, [mod], [game]) == (SavedMod(" 本地标题 & 补丁 ", LOCAL.source),)
+    with pytest.raises(ValueError, match="目标游戏的 mods 目录"):
         saves.mods_for_slot(resolved, [mod], [tmp_path / "Other Game"])
+
+
+def test_title_checks_are_exact_and_use_the_target_installation(tmp_path):
+    game, other = tmp_path / "game", tmp_path / "other"
+    upper = local_mod(game, "upper", "TestName")
+    lower = local_mod(game, "lower", "testname")
+    elsewhere = local_mod(other, "copy", "TestName")
+    installed = [upper, lower, elsewhere]
+    resolved = resolve_entries([ProfileEntry.from_mod(mod) for mod in (upper, lower)], installed)
+    desired = (SavedMod("TestName", LOCAL.source), SavedMod("testname", LOCAL.source))
+    assert saves.mods_for_slot(resolved, installed, [game, other]) == desired
+    state = saves.read_slot(make_target(tmp_path, make_save(mods=desired)))
+    assert not state.read_only_reason
+    comparison = compare_slot(state, installed, resolved, game_roots=[game, other])
+    assert comparison.previous_positions == (0, 1)
+    mixed = resolve_entries([ProfileEntry.from_mod(mod) for mod in (upper, elsewhere)], installed)
+    with pytest.raises(ValueError, match="多套游戏安装"):
+        saves.mods_for_slot(mixed, installed, [game, other])
+
+
+def test_excluded_or_new_same_title_directory_blocks_application(tmp_path):
+    game = tmp_path / "game"
+    installed_mod = local_mod(game, "first", "Same title")
+    hidden = local_mod(game, "excluded", "Same title")
+    installed = scan([ScanRoot(game / "mods", Source.LOCAL)], excluded_paths=[hidden.path]).mods
+    assert [mod.path for mod in installed] == [installed_mod.path]
+    rows = resolve_entries([ProfileEntry.from_mod(installed_mod)], installed)
+    with pytest.raises(ValueError, match="标题不唯一") as error:
+        saves.mods_for_slot(rows, installed, [game])
+    assert "excluded" in str(error.value)
+
+
+@pytest.mark.parametrize("titles, old, path_index, repaired", [
+    ((" Title ",), ("Title",), (0,), True),
+    ((" Title ", "Title "), ("Title",), (None,), False),
+    ((" Title ", "Title"), ("Title",), (1,), False),
+    ((" Title ",), ("Title", " Title "), (None, 0), False),
+])
+def test_legacy_title_matching_requires_a_single_unclaimed_installation(
+    tmp_path, titles, old, path_index, repaired,
+):
+    game = tmp_path / "game"
+    installed = [local_mod(game, str(i), title) for i, title in enumerate(titles)]
+    state = saves.read_slot(make_target(tmp_path, make_save(mods=tuple(SavedMod(s, LOCAL.source) for s in old))))
+    matches = saves.match_slot_mods(state, installed, game_roots=[game])
+    entries = saves.entries_from_slot(state, installed, game_roots=[game])
+    assert [entry.path for entry in entries] == [installed[i].path if i is not None else "" for i in path_index]
+    assert any(match.repair for match in matches) is repaired
+    if repaired:
+        hidden = local_mod(game, "hidden", "Title ")
+        assert hidden not in installed
+        assert not saves.entries_from_slot(state, installed, game_roots=[game])[0].path
+
+
+def test_invalid_xml_identifies_file_and_existing_oversized_title_can_be_corrected(tmp_path):
+    game = tmp_path / "game"
+    long_title = "中" * 50
+    mod = local_mod(game, "mod_dir", long_title)
+    resolved = resolve_entries([ProfileEntry.from_mod(mod)], [mod])
+    old = SavedMod(long_title, LOCAL.source)
+    state = saves.read_slot(make_target(tmp_path, make_save(mods=(old,))))
+    assert not state.read_only_reason
+    with pytest.raises(ValueError, match="127 个 UTF-8 字节"):
+        saves.mods_for_slot(resolved, [mod], [game])
+    with pytest.raises(ValueError):
+        saves.prepare_write(state, (old,))
+    assert DsonDocument.read(saves.prepare_write(state, (LOCAL,)).payload).mods() == (LOCAL,)
+    project = Path(mod.path) / "project.xml"
+    project.write_text("<project><Title>A & B</Title></project>", encoding="utf-8")
+    with pytest.raises(ValueError, match="project.xml 解析失败") as error:
+        saves.mods_for_slot(resolved, [mod], [game])
+    assert str(project) in str(error.value)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows save dialog and transaction")
+def test_imported_legacy_title_repairs_in_place_with_restore(qtbot, tmp_path, monkeypatch):
+    from darksort.profiles import ProfileStore
+    from darksort.ui import save_dialog
+
+    monkeypatch.setattr(saves, "require_game_stopped", lambda: None)
+    monkeypatch.setattr(save_dialog, "discover_slots", lambda _: [])
+    monkeypatch.setattr(save_dialog.QMessageBox, "information", lambda *_: None)
+    previews = []
+
+    def confirm(_dialog, _title, text, _button):
+        previews.append(text)
+        return True
+
+    monkeypatch.setattr(save_dialog, "confirmation_dialog", confirm)
+    game = tmp_path / "game"
+    installed = [local_mod(game, "folder", " 本地标题 & 补丁 ")]
+    original = make_save(mods=(SavedMod("本地标题 & 补丁", LOCAL.source),))
+    stored = SavedMod(" 本地标题 & 补丁 ", LOCAL.source)
+    target = make_target(tmp_path, original)
+    state = saves.read_slot(target)
+    data = tmp_path / "data"
+    profile = ProfileStore(data).new("从档位新建方案", saves.entries_from_slot(state, installed, game_roots=[game]))
+    rows = resolve_entries(profile.entries, installed)
+    dialog = save_dialog.SaveDialog(data, [], [game], installed, rows, profile=profile, initial_path=target)
+    qtbot.addWidget(dialog)
+    assert "可修正标题" in dialog.saved_view.toPlainText()
+    assert "仅方案 0" in dialog.difference.text() and "仅档位 0" in dialog.difference.text()
+    dialog.apply_button.click()
+    assert '原位 · 修正标题 "本地标题 & 补丁" → " 本地标题 & 补丁 "' in previews[0]
+    assert "移除" not in previews[0] and "加入" not in previews[0]
+    applied = saves.read_slot(target)
+    assert applied.mods == (stored,)
+    [backup], errors = dialog.backups.list(target)
+    assert not errors and (backup.directory / target.name).read_bytes() == original
+    saves.commit(dialog.backups.prepare_restore(applied, backup), dialog.backups)
+    assert target.read_bytes() == original
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ReplaceFileW transaction")
@@ -226,3 +346,67 @@ def test_refresh_discovers_new_slots_and_keeps_manually_opened_copy(qtbot, tmp_p
     assert dialog.slots.findData(str(new.resolve())) > 0
     dialog.select_path(new)
     assert not dialog.state.mods
+
+
+def test_backup_dialog_can_change_location_and_trash_only_the_selected_backup(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QListWidget, QPushButton
+
+    from darksort.settings import Settings
+    from darksort.ui import save_dialog
+    from darksort.ui.main_window import MainWindow
+
+    original = make_save()
+    target = make_target(tmp_path, original).resolve()
+    plan = saves.prepare_write(saves.read_slot(target), (LOCAL,))
+    data = tmp_path / "data"
+    owner = MainWindow(data, auto_scan=False)
+    qtbot.addWidget(owner)
+    old_backup = owner.save_backup_store().capture(plan)
+    folder, trash = tmp_path / "custom", tmp_path / "trash"
+    folder.mkdir()
+    trash.mkdir()
+    monkeypatch.setattr(save_dialog, "discover_slots", lambda _: [])
+    monkeypatch.setattr(save_dialog.QFileDialog, "getExistingDirectory", lambda *_: str(folder))
+    confirmations = []
+    monkeypatch.setattr(save_dialog, "confirmation_dialog",
+                        lambda _, title, detail, button: confirmations.append((title, detail, button)) or True)
+
+    class TrashFile:
+        def __init__(self, name):
+            self.path = Path(name)
+
+        def moveToTrash(self):
+            assert self.path == old_backup.directory
+            self.path.rename(trash / self.path.name)
+            return True
+
+    monkeypatch.setattr(save_dialog, "QFile", TrashFile)
+    dialog = save_dialog.SaveDialog(
+        data, [], [], [], [], initial_path=target, backup_store=owner.save_backup_store(),
+        change_backup_directory=owner.change_save_backup_directory,
+    )
+    qtbot.addWidget(dialog)
+
+    def inspect(backup_window):
+        buttons = {button.text(): button for button in backup_window.findChildren(QPushButton)}
+        items = backup_window.findChild(QListWidget)
+        buttons["更改备份位置…"].click()
+        assert dialog.backups.root == folder and items.count() == 1
+        new = dialog.backups.capture(plan)
+        assert new.directory.is_relative_to(folder)
+        buttons["使用默认位置"].click()
+        assert items.count() == 2
+        for index in range(items.count()):
+            if items.item(index).toolTip() == str(old_backup.directory):
+                items.setCurrentRow(index)
+                break
+        buttons["删除所选…"].click()
+        assert items.count() == 1 and new.directory.is_dir()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(QDialog, "exec", inspect)
+    dialog.backup_button.click()
+    assert target.read_bytes() == original and (trash / old_backup.directory.name).is_dir()
+    assert target.parent.name in confirmations[0][1] and str(old_backup.directory) in confirmations[0][1]
+    settings = Settings.load(data)
+    assert settings.previous_backup_directories == [str(folder)] and not settings.save_backup_directory

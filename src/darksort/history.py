@@ -171,4 +171,6 @@ def describe_change(before: Profile, after: Profile) -> str:
         lines.append("该方案的排序规则已变化")
     if before.locks != after.locks:
         lines.append(f"联锁发生变化 · {len(before.locks)} → {len(after.locks)} 组")
+    if before.library_locks != after.library_locks:
+        lines.append(f"可用联锁发生变化 · {len(before.library_locks)} → {len(after.library_locks)} 组")
     return "\n".join(lines) or "条目与顺序一致"

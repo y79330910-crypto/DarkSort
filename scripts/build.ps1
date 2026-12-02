@@ -75,7 +75,7 @@ try {
         $startupCheck.Dispose()
     }
 
-    Copy-Item -LiteralPath "$projectRoot/packaging/使用说明.txt" -Destination $bundleDir
+    Copy-Item -LiteralPath "$projectRoot/packaging/使用说明.txt", "$projectRoot/LICENSE" -Destination $bundleDir
     & $pythonExe scripts/release_update.py manifest $bundleDir $appVersion
     if ($LASTEXITCODE -ne 0) { throw 'Update manifest creation failed.' }
     $zipPath = Join-Path $distDir "DarkSort-$appVersion-windows-x64.zip"

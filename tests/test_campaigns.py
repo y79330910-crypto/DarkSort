@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from xml.sax.saxutils import escape
 
 import pytest
 import vdf
@@ -26,17 +27,20 @@ def install_game(game, *, steam=False):
     return executable
 
 
-def install_local(game, title):
-    directory = game / "mods" / title
+def install_local(game, directory_name, title):
+    directory = game / "mods" / directory_name
     directory.mkdir(parents=True)
-    (directory / "project.xml").write_text(f"<project><Title>{title}</Title></project>", encoding="utf-8")
+    (directory / "project.xml").write_text(
+        f"<project><Title>{escape(title)}</Title></project>", encoding="utf-8",
+    )
     return parse_mod(directory, Source.LOCAL)
 
 
 def test_uses_supported_native_executable_and_order_in_unicode_paths(tmp_path, monkeypatch):
     game = tmp_path / "游戏"
     executable = install_game(game, steam=True)
-    a, b = [install_local(game, title) for title in ("测试甲", "测试乙")]
+    a = install_local(game, "mod_a", " 测试甲 ")
+    b = install_local(game, "mod_b", "测试乙 & 补丁")
     entries = [ProfileEntry.from_mod(mod) for mod in (b, a)]
     rows = resolve_entries(entries, [a, b])
     [target] = campaigns.discover_launch_targets([game, game])
@@ -60,7 +64,7 @@ def test_uses_supported_native_executable_and_order_in_unicode_paths(tmp_path, m
     profile = json.loads((game / argument).read_text(encoding="utf-8"))
     assert profile == {
         "version": 1,
-        "mods": [{"name": title, "source": "mod_local_source"} for title in ("测试乙", "测试甲")],
+        "mods": [{"name": title, "source": "mod_local_source"} for title in ("测试乙 & 补丁", " 测试甲 ")],
     }
     assert not list(game.rglob("persist.game.json"))
 

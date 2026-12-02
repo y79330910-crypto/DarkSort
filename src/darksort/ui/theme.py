@@ -189,14 +189,25 @@ QPushButton[ruleDropTarget="true"] { background: $accent_tint; border-color: $ac
 QPushButton:pressed, QToolButton:pressed { background: $inset; }
 QPushButton:disabled, QToolButton:disabled { color: $dim; background: $inset; border-color: $border; }
 QPushButton#primary { background: $accent; color: $on_accent; border-color: $accent; font-weight: 650; }
-QPushButton#primary:hover { background: $accent_hover; }
+QPushButton#primary:enabled:hover { background: $accent_hover; }
+QPushButton#primary:enabled:pressed { background: $accent_pressed; border-color: $accent_pressed; }
+QPushButton#primary:enabled:focus { border-color: $text; }
 QPushButton#primary:disabled { color: $dim; background: $inset; border-color: $border; }
 QPushButton#applySave { color: $gold; background: $gold_tint; border-color: $gold_border; font-weight: 650; }
 QPushButton#applySave:hover { border-color: $gold; }
+QPushButton#applySave:enabled:pressed { background: $gold_pressed_tint; border-color: $gold; }
+QPushButton#applySave:enabled:focus { border-color: $gold; }
 QPushButton#sortNow, QPushButton#saveProfile:enabled, QPushButton#assistantButton {
     color: $accent; background: $accent_tint; border-color: $strong; font-weight: 650;
 }
 QPushButton#sortNow:hover, QPushButton#saveProfile:enabled:hover, QPushButton#assistantButton:hover { border-color: $accent; }
+QPushButton#sortNow:enabled:pressed, QPushButton#saveProfile:enabled:pressed,
+QPushButton#assistantButton:enabled:pressed, QPushButton#globalSearch:enabled:pressed,
+QPushButton#assistantMode:enabled:pressed {
+    background: $accent_pressed_tint; border-color: $accent;
+}
+QPushButton#sortNow:focus, QPushButton#saveProfile:enabled:focus,
+QPushButton#assistantButton:focus { border-color: $accent; }
 QPushButton#assistantMode:checked {
     color: $accent; background: $accent_tint; border-color: $accent;
 }
@@ -204,7 +215,11 @@ QLabel#assistantContext {
     color: $accent; background: $accent_tint; padding: 4px 8px; border-radius: 5px;
 }
 QPushButton#quiet, QToolButton#quiet { background: transparent; border-color: $border; }
-QPushButton#quiet:hover, QToolButton#quiet:hover { background: $raised; border-color: $strong; }
+QPushButton#quiet:enabled:hover, QToolButton#quiet:enabled:hover {
+    background: $raised; border-color: $strong;
+}
+QPushButton#quiet:enabled:pressed, QToolButton#quiet:enabled:pressed { background: $inset; }
+QPushButton#quiet[ruleDropTarget="true"] { background: $accent_tint; border-color: $accent; }
 QPushButton:focus, QToolButton:focus { border-color: $accent; }
 QPushButton#warningFilter, QPushButton#errorFilter, QPushButton#clearProblemFilter {
     padding: 2px 6px; font-size: 11px; font-weight: 600;
@@ -230,14 +245,20 @@ QToolButton#searchMode:hover, QToolButton#searchOptions:hover, QToolButton#searc
 QToolButton#searchChip:hover, QPushButton#globalSearch:hover { border-color: $accent; }
 QToolButton#searchMode:focus, QToolButton#searchOptions:focus, QToolButton#searchStep:focus,
 QToolButton#searchChip:focus, QPushButton#globalSearch:focus { border-color: $accent; }
+QToolButton#searchMode:enabled:pressed, QToolButton#searchOptions:enabled:pressed,
+QToolButton#searchStep:enabled:pressed, QToolButton#searchChip:enabled:pressed {
+    background: $accent_pressed_tint; border-color: $accent;
+}
 QToolButton#searchStep { padding: 1px; }
 QToolButton#searchChip { color: $accent; background: $accent_tint; font-size: 11px; }
 QToolButton::menu-indicator { subcontrol-position: right center; }
 QToolButton#sortOptions::menu-indicator, QToolButton#searchOptions::menu-indicator,
 QToolButton#launchOptions::menu-indicator { image: none; width: 0; }
 QToolButton#groupControl { padding: 1px; min-height: 18px; background: transparent; border-color: transparent; }
-QToolButton#groupControl:hover, QToolButton#groupControl:focus { background: $raised; border-color: $strong; }
+QToolButton#groupControl:enabled:hover { background: $raised; border-color: $strong; }
 QToolButton#groupControl:checked { background: $accent_tint; border-color: $accent; }
+QToolButton#groupControl:enabled:pressed { background: $accent_pressed_tint; }
+QToolButton#groupControl:enabled:focus { border-color: $accent; }
 QToolButton#groupControl::menu-indicator { image: none; width: 0; }
 QTreeWidget#groupShelf { background: $surface; border: none; outline: none; }
 QTreeWidget#groupShelf::item { min-height: 24px; border-bottom: 1px solid $border; }
@@ -307,6 +328,9 @@ QCheckBox::indicator {
     width: 11px; height: 11px; background: $inset; border: 1px solid $dim; border-radius: 2px;
 }
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; }
+QCheckBox:disabled { color: $dim; }
+QCheckBox::indicator:disabled { background: $inset; border-color: $border; }
+QCheckBox::indicator:disabled:checked { background: $raised; border-color: $dim; }
 QToolTip { background: $raised; color: $text; border: 1px solid $strong; padding: 4px; }
 """)
 
@@ -354,10 +378,13 @@ def apply_theme(app: QApplication, key: str = DEFAULT_THEME) -> None:
         STYLE.substitute(
             asdict(theme),
             accent_hover=QColor(theme.accent).lighter(112).name(),
+            accent_pressed=QColor(theme.accent).darker(114).name(),
             accent_tint=theme.tint(theme.accent).name(),
+            accent_pressed_tint=theme.tint(theme.accent, 0.32).name(),
             gold=gold,
             gold_tint=theme.tint(gold, 0.15).name(),
             gold_border=theme.tint(gold, 0.35).name(),
+            gold_pressed_tint=theme.tint(gold, 0.30).name(),
             problem_yellow=yellow,
             problem_red=red,
             warning_tint=theme.tint(yellow, 0.10).name(),

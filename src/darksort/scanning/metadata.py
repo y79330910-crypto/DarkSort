@@ -5,26 +5,43 @@ from pathlib import Path
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 
-from darksort.models import Mod, Source
+from darksort.models import MAX_LOCAL_TITLE_BYTES, Mod, Source
 
 MAX_PROJECT_SIZE = 4 * 1024 * 1024
 PREVIEWS = ("preview_icon.png", "preview.png", "preview.jpg", "thumbnail.png", "icon.png")
+
+
+def read_project_xml(path: Path):
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_PROJECT_SIZE + 1)
+    if len(raw) > MAX_PROJECT_SIZE:
+        raise ValueError("project.xml 超过 4 MiB")
+    return ElementTree.fromstring(raw)
+
+
+def game_project_title(project) -> str:
+    title = project.find("Title") if project.tag == "project" else None
+    return (title.text or "") if title is not None else ""
 
 
 def parse_mod(folder: Path, source: Source) -> Mod:
     warnings: list[str] = []
     fields: dict[str, str] = {}
     tags: list[str] = []
+    title = ""
     project = folder / "project.xml"
     if not project.is_file():
         warnings.append("缺少 project.xml，已按旧版 Mod 识别，请核对名称和类别。")
     else:
         try:
-            if project.stat().st_size > MAX_PROJECT_SIZE:
-                raise ValueError("project.xml 超过 4 MiB")
-            tree = ElementTree.fromstring(project.read_bytes())
-            if tree.tag.rsplit("}", 1)[-1].casefold() != "project":
+            tree = read_project_xml(project)
+            title = game_project_title(tree)
+            if tree.tag != "project":
                 warnings.append("project.xml 根节点不是 project，请核对元数据。")
+            elif not title.strip():
+                warnings.append("project.xml 缺少有效的 <Title>，请核对标签及内容。")
+            elif source == Source.LOCAL and len(title.encode("utf-8")) > MAX_LOCAL_TITLE_BYTES:
+                warnings.append(f"project.xml 的 <Title> 超过 {MAX_LOCAL_TITLE_BYTES} 个 UTF-8 字节。")
             for child in tree:
                 tag = child.tag.rsplit("}", 1)[-1].casefold()
                 if tag == "tags":
@@ -32,11 +49,9 @@ def parse_mod(folder: Path, source: Source) -> Mod:
                     tags.extend(text for node in nodes if (text := (node.text or "").strip()))
                 else:
                     fields[tag] = "".join(child.itertext()).strip()
-        except (OSError, ValueError, ElementTree.ParseError, DefusedXmlException) as exc:
+        except (OSError, ValueError, LookupError, ElementTree.ParseError, DefusedXmlException) as exc:
             warnings.append(f"project.xml 解析失败，已保留目录：{exc}")
-    name = fields.get("title") or folder.name
-    if fields and not fields.get("title"):
-        warnings.append("缺少标题，使用目录名。")
+    name = title.strip() or fields.get("title") or folder.name
     workshop_id = fields.get("publishedfileid") or None
     if workshop_id and (
         not workshop_id.isascii()
@@ -82,5 +97,5 @@ def parse_mod(folder: Path, source: Source) -> Mod:
         preview_path=preview,
         warnings=tuple(dict.fromkeys(warnings)),
         target_build=fields.get("targetbuild", ""),
-        project_title=fields.get("title", ""),
+        project_title=title,
     )

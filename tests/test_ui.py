@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QContextMenuEvent, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMenu,
     QMessageBox,
+    QProxyStyle,
+    QStyle,
     QToolButton,
 )
 
@@ -39,10 +41,10 @@ from darksort.settings import DEFAULT_THEME, Settings
 from darksort.ui.ai_dialogs import ModTextDialog
 from darksort.ui.feature_guide import FeatureGuideDialog
 from darksort.ui.file_replacements import FileImportDialog, FilePackDialog
-from darksort.ui.group_panel import ModGroupDialog
+from darksort.ui.group_panel import ModGroupDialog, NewGroupButton
 from darksort.ui.local_mods import NewModDialog, WorkshopCopyDialog
 from darksort.ui.main_window import MainWindow
-from darksort.ui.mod_list import ROLE, GroupDragHandle, column_rects
+from darksort.ui.mod_list import MIME, ROLE, GroupDragHandle, column_rects
 from darksort.ui.mod_menu import ModMenuDialog
 from darksort.ui.path_dialog import PathDialog
 from darksort.ui.plan_dialogs import HistoryDialog
@@ -329,6 +331,341 @@ def test_group_collapse_preserves_order_and_removing_anchor_keeps_group(qtbot, t
     assert window.profile_list.item(1).data(ROLE)["number"] == 2
     window.remove_indices([0])
     assert window.profile.groups == [ProfileGroup(draft[1].id, "一组")]
+
+
+def test_plan_drop_preserves_the_view_and_honors_folded_boundaries(qtbot, tmp_path, mods):
+    installed = [replace(mods[-1], name=f"测试 {i:03}", path=str(tmp_path / f"mod{i}")) for i in range(120)]
+    window = make_window(qtbot, tmp_path, installed)
+    window.add_keys([mod.key for mod in installed[:-1]])
+    plan = window.profile_list
+    before = window.profile.entries.copy()
+    folded = ProfileGroup(before[25].id, "折叠标题")
+    next_group = ProfileGroup(before[29].id, "下一标题")
+    window.edit_profile("测试标题", replace(window.profile, groups=[folded, next_group]))
+    window.collapsed_groups.add(folded.anchor)
+    window.render_lists()
+    assert window.can_reorder_manually() and not plan.reorder_blocked
+    header = next(plan.item(i) for i in range(plan.count()) if plan.item(i).data(ROLE).get("group") == folded.anchor)
+    assert plan.boundary_at(header, False) == 25 and plan.boundary_at(header, True) == 29
+    assert plan.drop_position(plan.visualItemRect(header).bottomLeft() + QPoint(8, 0))[1] == 29
+    window.handle_drop("profile", {"side": "profile", "entry_ids": [before[21].id], "values": [21]}, 29)
+    assert window.profile.entries[24:28] == before[25:29]
+    assert window.profile.entries[28] == before[21]
+    window.undo_stack.undo()
+    QApplication.processEvents()
+    bar = plan.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    anchor = plan.scroll_anchor()
+    assert anchor and bar.value() > 0
+    window.handle_drop("profile", {"side": "library", "values": [installed[-1].key]}, 60)
+    QApplication.processEvents()
+    assert window.resolved[60].mod == installed[-1] and plan.scroll_anchor() == anchor
+    previous = bar.value()
+    plan.drag_scroll.follow(QPoint(5, plan.viewport().height() - 1))
+    assert plan.drag_scroll.timer.isActive()
+    plan.drag_scroll.tick()
+    assert bar.value() > previous
+    plan.clear_drop_line()
+    assert not plan.drag_scroll.timer.isActive()
+
+
+def test_drag_feedback_distinguishes_appending_from_reordering(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    first = ModGroup("一组", "#75b9ea", (ProfileEntry.from_mod(mods[0]),))
+    second = ModGroup("二组", "#ac8be0", (ProfileEntry.from_mod(mods[1]),))
+    window.save_mod_group(first)
+    window.save_mod_group(second)
+    window.show_utility_page(window.utility.groups_page)
+    shelf = window.utility.group_shelf
+    shelf.expand_all(True)
+    tree = shelf.tree
+    library = window.library_list
+    root = tree.topLevelItem(0)
+    child_point = tree.visualItemRect(root.child(0)).center()
+    mime = QMimeData()
+    mime.setData(MIME, json.dumps({
+        "side": "library", "profile_id": window.profile.id, "values": [mods[2].key],
+    }).encode())
+
+    def enter(view, point):
+        event = QDragEnterEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                                Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        event.source = lambda: library
+        view.dragEnterEvent(event)
+        assert event.isAccepted()
+
+    enter(window.profile_list, window.profile_list.viewport().rect().center())
+    assert window.profile_list.reflow.destination == 0 and not window.profile_list.reflow.isHidden()
+    window.profile_list.clear_drop_line()
+    assert window.profile_list.reflow.isHidden()
+
+    enter(tree, child_point)
+    assert tree.drop_cue.label == "加入此组"
+    assert tree.drop_cue.geometry().center().y() == tree.visualItemRect(root).center().y()
+    event = QDropEvent(QPointF(child_point), Qt.DropAction.MoveAction, mime,
+                       Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    event.source = lambda: library
+    tree.dropEvent(event)
+    assert event.isAccepted() and tree.drop_cue.isHidden()
+    qtbot.waitUntil(lambda: len(window.profile.mod_groups[0].members) == 2)
+    assert window.profile.mod_groups[0].members[-1].reference == mods[2].reference
+    assert "已将 1 项加入「一组」" in window.statusBar().currentMessage()
+
+    tree.drop_source = tree
+    tree.dragged = first.id, first.members[0].id
+    target = tree.topLevelItem(1).child(0)
+    assert not tree.update_drop_feedback(tree.visualItemRect(target).center())
+    assert tree.drop_cue.rejected and tree.drop_cue.label == "仅可在组内调序"
+    tree.clear_drop()
+    assert tree.drop_cue.isHidden()
+
+
+def test_plan_drag_moves_only_the_preview_rows_and_marks_the_committed_row(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    window.add_keys([mod.key for mod in mods])
+    plan = window.profile_list
+    plan.setCurrentRow(0)
+    first = window.profile.entries[0].id
+    upper = plan.visualItemRect(plan.item(1))
+    lower = plan.visualItemRect(plan.item(2))
+    point = lower.topLeft() + QPoint(12, 3)
+    plan.drag_values = (0,)
+    plan.begin_reflow(plan)
+    plan.update_drop_position(point)
+    preview = plan.reflow
+    assert preview.gap == upper.height() and preview.destination == 2
+    assert preview.kept == [1, 2]
+    preview.animation.setCurrentTime(preview.animation.duration())
+    assert preview.position(0) - preview.scroll == upper.top() - upper.height()
+    assert preview.position(1) - preview.scroll == lower.top()
+    assert plan.visualItemRect(plan.item(2)) == lower
+    point.setY(preview.gap_top() - preview.scroll + preview.gap // 2)
+
+    original = list(window.profile.entries)
+    mime = QMimeData()
+    mime.setData(MIME, json.dumps({
+        "side": "profile", "profile_id": window.profile.id, "entry_ids": [first], "values": [0],
+    }).encode())
+    event = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                       Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    event.source = lambda: plan
+    plan.dropEvent(event)
+    assert event.isAccepted() and preview.isHidden()
+    qtbot.waitUntil(lambda: not plan.drop_landing.isHidden())
+    assert window.profile.entries == [original[1], original[0], original[2]]
+    assert plan.drop_landing.geometry() == plan.visualItemRect(plan.item(1)).adjusted(3, 1, -3, -1)
+    qtbot.mouseClick(plan.viewport(), Qt.MouseButton.LeftButton,
+                     pos=plan.visualItemRect(plan.item(0)).center())
+    assert plan.drop_landing.isHidden()
+
+
+def test_group_member_drag_opens_a_full_slot_and_commits_at_that_slot(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    members = tuple(ProfileEntry.from_mod(mod) for mod in mods)
+    group = ModGroup("分组", "#75b9ea", members)
+    window.save_mod_group(group)
+    window.show_utility_page(window.utility.groups_page)
+    tree = window.utility.group_shelf.tree
+    root = tree.topLevelItem(0)
+    first, last = root.child(0), root.child(2)
+    tree.dragged = group.id, members[0].id
+    payload = {"side": "group-member", "profile_id": window.profile.id,
+               "members": [[group.id, members[0].id]]}
+    mime = QMimeData()
+    mime.setData(MIME, json.dumps(payload).encode())
+    point = tree.visualItemRect(last).bottomLeft() + QPoint(12, -2)
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    enter.source = lambda: tree
+    tree.dragEnterEvent(enter)
+    preview = tree.reflow
+    assert enter.isAccepted() and not preview.isHidden()
+    assert preview.gap == tree.visualItemRect(first).height()
+    assert preview.destination == (last, True)
+    point.setY(preview.gap_top() - preview.scroll + preview.gap // 2)
+    drop = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    drop.source = lambda: tree
+    tree.dropEvent(drop)
+    assert drop.isAccepted() and preview.isHidden()
+    qtbot.waitUntil(lambda: window.profile.mod_groups[0].members == (*members[1:], members[0]))
+    assert not tree.drop_landing.isHidden()
+
+
+def test_group_handle_drag_keeps_expanded_members_with_their_header(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    first = ModGroup("界面", "#75b9ea", (ProfileEntry.from_mod(mods[0]),))
+    second = ModGroup("其他", "#ac8be0", tuple(ProfileEntry.from_mod(mod) for mod in mods[1:]))
+    window.save_mod_group(first)
+    window.save_mod_group(second)
+    window.show_utility_page(window.utility.groups_page)
+    shelf = window.utility.group_shelf
+    shelf.expand_all(True)
+    tree = shelf.tree
+    source_root, destination_root = tree.topLevelItem(0), tree.topLevelItem(1)
+    source = tree.itemWidget(source_root, 0).findChild(GroupDragHandle)
+    mime = QMimeData()
+    mime.setData(MIME, json.dumps(source.payload).encode())
+    point = tree.visualItemRect(destination_root.child(1)).center()
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    enter.source = lambda: source
+    tree.dragEnterEvent(enter)
+    preview = tree.reflow
+    assert enter.isAccepted() and not preview.isHidden()
+    assert preview.gap == (tree.visualItemRect(source_root).height()
+                           + tree.visualItemRect(source_root.child(0)).height())
+    assert preview.slot == len(preview.kept)
+    point.setY(preview.gap_top() - preview.scroll + preview.gap // 2)
+    drop = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    drop.source = lambda: source
+    tree.dropEvent(drop)
+    assert drop.isAccepted() and preview.isHidden()
+    _, finish = source.result
+    finish()
+    assert window.profile.mod_groups == [second, first]
+    assert tree.topLevelItem(1).child(0).data(0, ROLE).entry.id == first.members[0].id
+
+
+def test_drag_return_reuses_card_and_stops_on_new_input(qtbot, tmp_path, mods, monkeypatch):
+    window = make_window(qtbot, tmp_path, mods)
+    view = window.library_list
+    view.setCurrentRow(0)
+
+    class CancelledDrag:
+        def __init__(self, _source):
+            self.card = None
+
+        def setMimeData(self, _mime):
+            pass
+
+        def setPixmap(self, card):
+            self.card = card
+
+        def setHotSpot(self, _point):
+            pass
+
+        def exec(self, _actions, _default):
+            assert not self.card.isNull()
+            assert self.card.deviceIndependentSize().width() >= view.visualItemRect(view.item(0)).width()
+            return Qt.DropAction.IgnoreAction
+
+    monkeypatch.setattr("darksort.ui.mod_list.QDrag", CancelledDrag)
+    view.startDrag(Qt.DropAction.MoveAction)
+    assert not view.drag_return.isHidden()
+    qtbot.mouseClick(view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=view.visualItemRect(view.item(1)).center())
+    assert view.currentRow() == 1 and view.drag_return.isHidden()
+    assert not window.profile.entries
+
+    class NoMotionStyle(QProxyStyle):
+        def styleHint(self, hint, option=None, widget=None, returnData=None):
+            if hint == QStyle.StyleHint.SH_Widget_Animation_Duration:
+                return 0
+            return super().styleHint(hint, option, widget, returnData)
+
+    style = NoMotionStyle()
+    style.setParent(view.drag_return)
+    view.drag_return.setStyle(style)
+    view.startDrag(Qt.DropAction.MoveAction)
+    assert view.drag_return.isHidden()
+
+
+def test_folding_keeps_unaffected_widgets_and_refreshes_button_state(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    library = window.library_list
+    library.clearSelection()
+    assert not window.library_add_button.isEnabled() and not window.plan_remove_button.isEnabled()
+    library.setCurrentRow(0)
+    assert window.library_add_button.isEnabled()
+    window.library_add_button.click()
+    entry = window.profile.entries[0]
+    group = ModGroup("一组", "#75b9ea", (entry,))
+    window.save_mod_group(group)
+    window.edit_profile("添加计划标题", replace(window.profile, groups=[ProfileGroup(entry.id, "标题")]))
+    untouched = library.item(0)
+    plan = window.profile_list
+    plan.setCurrentRow(1)
+    assert window.plan_remove_button.isEnabled() and window.locate_button.isEnabled()
+    window.toggle_group(plan.item(0))
+    assert plan.count() == 1 and library.item(0) is untouched
+    assert not window.plan_remove_button.isEnabled() and not window.locate_button.isEnabled()
+    window.toggle_group(plan.item(0))
+    assert plan.count() == 2 and plan.item(1).data(ROLE)["entry_id"] == entry.id
+
+    shelf = window.utility.group_shelf
+    root = shelf.tree.topLevelItem(0)
+    control = shelf.headers[group.id]
+    shelf.expand_all(False)
+    assert shelf.tree.topLevelItem(0) is root and not root.isExpanded()
+    assert shelf.headers[group.id] is control and control.accessibleName() == "展开分组"
+    shelf.expand_all(True)
+    assert root.isExpanded() and control.accessibleName() == "折叠分组"
+
+
+def test_workbench_drops_and_batch_removal_use_the_selected_rows(qtbot, tmp_path, mods, monkeypatch):
+    window = make_window(qtbot, tmp_path, mods)
+    window.add_keys([mods[0].key, mods[1].key])
+    a, b = window.profile.entries
+    first = ModGroup("甲组", "#75b9ea", (a, b))
+    second = ModGroup("乙组", "#75b9ea", (a,))
+    empty = ModGroup("空组", "#75b9ea")
+    window.edit_profile("建立分组", replace(window.profile, mod_groups=[first, second, empty]))
+    window.show_utility_page(window.utility.groups_page)
+    shelf = window.utility.group_shelf
+    tree = shelf.tree
+
+    def drop(view, source, payload, pos):
+        mime = QMimeData()
+        mime.setData(MIME, json.dumps(payload).encode())
+        landed = []
+        view.dropEvent(SimpleNamespace(source=lambda: source, mimeData=lambda: mime,
+                                      position=lambda: QPointF(pos), acceptProposedAction=lambda: landed.append(True),
+                                      ignore=lambda: landed.append(False)))
+        assert landed == [True]
+
+    grip = next(handle for handle in tree.findChildren(GroupDragHandle) if handle.payload["group_id"] == empty.id)
+    assert grip.isEnabled()
+    drop(tree, grip, grip.payload, tree.visualItemRect(tree.topLevelItem(0)).topLeft() + QPoint(4, 1))
+    grip.result[1]()
+    assert [group.id for group in window.profile.mod_groups] == [empty.id, first.id, second.id]
+
+    drop(tree, window.profile_list, {"side": "profile", "values": [0, 1], "entry_ids": [a.id, b.id]},
+         tree.visualItemRect(tree.topLevelItem(0)).center())
+    qtbot.waitUntil(lambda: window.profile.mod_groups[0].members == (a, b))
+    new_groups = []
+    monkeypatch.setattr(window, "edit_mod_group", lambda **kwargs: new_groups.append(kwargs["members"]))
+    drop(shelf.findChild(NewGroupButton), window.library_list, {"side": "library", "values": [mods[2].key]}, QPoint())
+    qtbot.waitUntil(lambda: bool(new_groups))
+    assert new_groups[0][0].reference == mods[2].reference and window.profile.entries == [a, b]
+
+    tree.topLevelItem(0).setExpanded(True)
+    tree.topLevelItem(1).setExpanded(True)
+    picked = tree.topLevelItem(0).child(0)
+    tree.setCurrentItem(picked)
+    tree.topLevelItem(1).child(1).setSelected(True)
+    before = window.profile.mod_groups.copy()
+    shelf.member_menu(tree.visualItemRect(picked).center())
+    menu = visible_mod_menu(tree)
+    menu_action(menu, "移出所选 2 项").trigger()
+    menu.hide()
+    assert [group.members for group in window.profile.mod_groups] == [(b,), (a,), (a,)]
+    assert window.profile.entries == [a, b]
+    window.undo_stack.undo()
+    assert window.profile.mod_groups == before
+
+    filter_list(window.library_search, mods[2].name)
+    window.handle_drop("library", {"side": "profile", "values": [0]}, 0)
+    assert window._temporary_target == ModLocation("library", mods[0].key)
+    assert window.library_list.currentItem().data(ROLE)["value"] == mods[0].key
+    assert window.profile.mod_groups == before
+    window.undo_stack.undo()
+    window.plan_menu_commands(a.id, [0])["remove_with_groups"].run()
+    assert window.profile.entries == [b]
+    assert all(a.reference not in {member.reference for member in group.members} for group in window.profile.mod_groups)
+    window.undo_stack.undo()
+    assert window.profile.entries == [a, b] and window.profile.mod_groups == before
 
 
 def test_sort_preview_creates_snapshot_before_changing_the_working_order(qtbot, tmp_path, mods, monkeypatch):
@@ -646,13 +983,13 @@ def test_lock_moves_as_a_unit_and_can_be_disabled_and_enabled(qtbot, tmp_path, m
 
     window.remove_selected()
     assert window.profile.entries == [b]
-    group, = window.profile.mod_groups
-    assert group.locked and group.members == (a, c)
-    assert window.utility.tabs.currentWidget() == window.utility.groups_page
+    lock, = window.profile.library_locks
+    assert not window.profile.mod_groups
+    assert [member.id for member in lock.members] == [a.id, c.id]
     window.save_profile()
-    assert window.store.load(window.profile.id).mod_groups == [group]
-    window.apply_mod_group(group.id, "profile")
-    assert window.profile.entries == [b, a, c]
+    assert window.store.load(window.profile.id).library_locks == [lock]
+    window.add_keys([mods[2].key])
+    assert [entry.id for entry in window.profile.entries] == [b.id, a.id, c.id]
     assert window.profile.locks[0].members == (a.id, c.id)
 
 
@@ -812,6 +1149,9 @@ def test_rule_dialog_copies_mod_targets_by_drag_from_all_three_lists(qtbot, tmp_
         def setPixmap(self, _):
             pass
 
+        def setHotSpot(self, _):
+            pass
+
         def exec(self, actions, default_action):
             assert default_action == Qt.DropAction.MoveAction
             point = QPointF(destination.rect().center())
@@ -923,9 +1263,10 @@ def test_linked_mod_folder_and_metadata_actions_follow_clicked_row(qtbot, tmp_pa
     assert [Path(path) for path in opened] == [Path(mods[1].path), Path(mods[0].path)]
     assert tagged == [mods[0]]
     window.remove_selected()
-    assert [member.reference for member in window.profile.mod_groups[0].members] == [
+    assert [member.reference for member in window.profile.library_locks[0].members] == [
         mod.reference for mod in mods[:2]
     ]
+    assert not window.profile.mod_groups
 
 
 def test_undo_redo_restores_full_link_and_tracks_saved_state(qtbot, tmp_path, mods):
@@ -942,7 +1283,8 @@ def test_undo_redo_restores_full_link_and_tracks_saved_state(qtbot, tmp_path, mo
     initial = [entry.id for entry in window.profile.entries]
     lock, = window.profile.locks
     window.remove_indices([1])
-    assert [entry.id for entry in window.profile.mod_groups[0].members] == initial[:2]
+    assert [entry.id for entry in window.profile.library_locks[0].members] == initial[:2]
+    assert not window.profile.mod_groups
     assert window.save_profile() and not window.dirty
 
     qtbot.waitExposed(window)
@@ -954,7 +1296,7 @@ def test_undo_redo_restores_full_link_and_tracks_saved_state(qtbot, tmp_path, mo
     assert window.dirty and [entry.id for entry in window.profile.entries] == initial
     assert not window.profile.mod_groups and window.profile.locks == [lock]
     qtbot.keyClick(view, Qt.Key.Key_Z, modifier=Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
-    assert not window.dirty and [entry.id for entry in window.profile.mod_groups[0].members] == initial[:2]
+    assert not window.dirty and [entry.id for entry in window.profile.library_locks[0].members] == initial[:2]
     qtbot.keyClick(view, Qt.Key.Key_Z, modifier=Qt.KeyboardModifier.ControlModifier)
     qtbot.keyClick(view, Qt.Key.Key_Y, modifier=Qt.KeyboardModifier.ControlModifier)
     assert not window.dirty
@@ -1525,6 +1867,9 @@ def test_group_member_menu_and_drag_inside_group_and_into_plan(qtbot, tmp_path, 
         def setPixmap(self, _):
             pass
 
+        def setHotSpot(self, _):
+            pass
+
         def exec(self, _actions, _default_action):
             position = (tree.visualItemRect(tree.topLevelItem(0).child(2)).bottomLeft()
                         if destination is tree else QPoint(5, 5))
@@ -1585,6 +1930,9 @@ def test_group_batch_drop_previews_final_positions_and_keeps_shared_members(qtbo
             self.mime = mime
 
         def setPixmap(self, _pixmap):
+            pass
+
+        def setHotSpot(self, _):
             pass
 
         def exec(self, _actions, _default):
@@ -1716,7 +2064,8 @@ def test_prerequisites_apply_as_one_edit_and_guard_removal(qtbot, tmp_path, mods
     assert not window.profile.entries and "无法启用前置" in window.statusBar().currentMessage()
 
 
-def test_tools_create_copy_and_uninstall_from_the_normal_menus(qtbot, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_tools_create_copy_and_uninstall_from_the_normal_menus(qtbot, tmp_path, monkeypatch, cleanup):
     game = tmp_path / "game"
     executable = game / "_windows/win64/Darkest.exe"
     executable.parent.mkdir(parents=True)
@@ -1764,6 +2113,7 @@ def test_tools_create_copy_and_uninstall_from_the_normal_menus(qtbot, tmp_path, 
     assert window.profile.entries[0].id == upstream.id
     assert window.profile.locks[0].members == (upstream.id, dependency.id)
     assert window.profile.rules[0].first == converted.reference
+    window.save_mod_group(ModGroup("本地副本", "#75b9ea", (window.profile.entries[0],)))
 
     confirmations = []
     trash = tmp_path / "trash"
@@ -1779,12 +2129,20 @@ def test_tools_create_copy_and_uninstall_from_the_normal_menus(qtbot, tmp_path, 
 
     monkeypatch.setattr("darksort.ui.main_window.QFile", TrashFile)
     monkeypatch.setattr("darksort.ui.main_window.require_game_stopped", lambda: None)
-    monkeypatch.setattr("darksort.ui.main_window.confirmation_dialog",
-                        lambda _, title, detail, button: confirmations.append((title, detail, button)) or True)
+    def confirm(_, title, detail, button, *, option):
+        confirmations.append((title, detail, button))
+        option.setChecked(cleanup)
+        return True
+
+    monkeypatch.setattr("darksort.ui.main_window.confirmation_dialog", confirm)
     menu = open_mod_context(qtbot, window.profile_list, 0)
     menu_action(menu, "卸载本地 Mod…").trigger()
     menu.hide()
     qtbot.waitUntil(lambda: window.worker is None)
+    if cleanup:
+        assert not window.profile.entries and not window.profile.mod_groups[0].members
+        assert blank.is_dir() and "联锁组会整组移出" in confirmations[0][1]
+        window.undo_stack.undo()
     assert window.resolved[0].mod is None and window.resolved[0].entry.id == upstream.id
     assert not Path(converted.path).exists() and (trash / Path(converted.path).name).is_dir()
     assert window.profile.name in confirmations[0][1] and source.is_dir()
@@ -1881,6 +2239,154 @@ def test_library_context_can_join_as_lock_or_under_heading_in_one_edit(qtbot, tm
     menu.hide()
     assert [row.mod for row in window.resolved] == [first, required]
     assert window.profile.groups == [ProfileGroup(window.profile.entries[0].id, "预设标题")]
+
+
+def test_available_lock_can_be_saved_activated_and_unlocked(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    first, second, required = mods
+    window.profile.rules = [OrderRule(first.reference, required.reference, "requires")]
+    window.render_lists()
+    view = window.library_list
+
+    def row_index(mod):
+        return next(i for i in range(view.count()) if view.item(i).data(ROLE)["value"] == mod.key)
+
+    for mod in (first, second):
+        view.item(row_index(mod)).setSelected(True)
+    menu = open_mod_context(qtbot, view, row_index(first))
+    menu_action(menu, "联锁选中项").trigger()
+    menu.hide()
+    [lock] = window.profile.library_locks
+    assert not window.profile.mod_groups and not window.profile.entries and not window.profile.locks
+    assert view.count() == len(mods) and view.item(row_index(first)).data(ROLE)["available_locked"]
+    assert window.save_profile()
+    window.activate_profile(window.store.load(window.profile.id))
+    assert window.profile.library_locks == [lock] and not window.profile.mod_groups
+
+    view.clearSelection()
+    view.item(row_index(second)).setSelected(True)
+    assert view.lock_selection == {first.key} and window.library_selection.text() == "2 已选"
+    window.handle_drop("profile", {"side": "library", "values": [second.key]}, 0)
+    grouped_mods = [member.reference for member in lock.members]
+    assert [row.entry.reference for row in window.resolved] == [*grouped_mods, required.reference]
+    [active] = window.profile.locks
+    assert active.members == tuple(entry.id for entry in window.profile.entries[:2])
+    assert not window.profile.library_locks
+    assert window.remove_indices([0]) and not window.profile.mod_groups
+    assert [member.reference for member in window.profile.library_locks[0].members] == grouped_mods
+    qtbot.waitUntil(lambda: not visible_mod_menu(view))
+    menu = open_mod_context(qtbot, view, row_index(second))
+    menu_action(menu, "解除联锁").trigger()
+    menu.hide()
+    assert not window.profile.library_locks and not window.profile.mod_groups
+    window.add_keys([second.key])
+    assert [row.mod for row in window.resolved] == [required, second] and not window.profile.locks
+
+
+def test_available_lock_includes_linked_prerequisites_and_requires_every_install(qtbot, tmp_path, mods):
+    first, second, dependent = mods
+    window = make_window(qtbot, tmp_path, mods)
+    window.lock_available([first.key, second.key])
+    window.profile.rules = [OrderRule(dependent.reference, first.reference, "requires")]
+    window.render_lists()
+    window.on_scan_completed(Discovery(), ScanResult(mods=[first, dependent]))
+    window.add_keys([dependent.key])
+    assert not window.profile.entries and not window.profile.locks
+    assert second.name in window.statusBar().currentMessage()
+    window.on_scan_completed(Discovery(), ScanResult(mods=mods))
+    window.add_keys([dependent.key])
+    assert [row.mod for row in window.resolved] == [dependent, first, second]
+    assert window.profile.locks[0].members == tuple(entry.id for entry in window.profile.entries[1:])
+    window.unlock_selected(indices=[1])
+    assert not window.profile.locks and not window.profile.library_locks and not window.profile.mod_groups
+
+
+def test_library_manual_drop_uses_the_animated_slot_for_the_whole_lock(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    view = window.library_list
+    window.library_search.set_order("manual")
+    first, second, last = window.library_keys
+    window.lock_available([first, second])
+    mime = QMimeData()
+    mime.setData(MIME, json.dumps({
+        "side": "library", "profile_id": window.profile.id, "values": [second],
+    }).encode())
+    point = view.visualItemRect(view.item(2)).bottomLeft() + QPoint(12, -2)
+    view.drag_values = (1,)
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    enter.source = lambda: view
+    view.dragEnterEvent(enter)
+    assert enter.isAccepted() and not view.reflow.isHidden()
+    assert view.reflow.kept == [2] and view.reflow.destination == 3
+    assert view.reflow.gap == view.visualItemRect(view.item(0)).height() * 2
+    point.setY(view.reflow.gap_top() - view.reflow.scroll + view.reflow.gap // 2)
+    drop = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    drop.source = lambda: view
+    view.dropEvent(drop)
+    assert drop.isAccepted() and view.reflow.isHidden() and not view.drag_scroll.timer.isActive()
+    qtbot.waitUntil(lambda: window.library_keys == [last, first, second])
+    assert not view.drop_landing.isHidden()
+    window.undo_stack.undo()
+    assert window.library_keys == [first, second, last]
+    window.undo_stack.redo()
+    assert window.library_keys == [last, first, second]
+
+    window.add_keys([first])
+    window.profile_list.drag_values = (1,)
+    entry = window.profile.entries[1]
+    mime.setData(MIME, json.dumps({
+        "side": "profile", "profile_id": window.profile.id, "entry_ids": [entry.id], "values": [1],
+    }).encode())
+    point = view.visualItemRect(view.item(0)).topLeft() + QPoint(12, 2)
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    enter.source = lambda: window.profile_list
+    view.dragEnterEvent(enter)
+    assert enter.isAccepted() and view.reflow.destination == 0
+    point.setY(view.reflow.gap_top() - view.reflow.scroll + view.reflow.gap // 2)
+    drop = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
+                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    drop.source = lambda: window.profile_list
+    view.dropEvent(drop)
+    assert drop.isAccepted()
+    qtbot.waitUntil(lambda: window.library_keys == [first, second, last])
+    assert not window.profile.entries and not window.profile.mod_groups
+    window.undo_stack.undo()
+    assert len(window.profile.entries) == 2
+    assert Settings.load(tmp_path).library_order == [last, first, second]
+
+
+def test_library_manual_order_preserves_filtered_and_unavailable_positions(qtbot, tmp_path, mods):
+    installed = [
+        replace(mods[-1], name=f"{i:02d} {'Shown' if i % 2 == 0 else 'Hidden'}", path=str(tmp_path / f"mod{i}"))
+        for i in range(6)
+    ]
+    window = make_window(qtbot, tmp_path, installed)
+    bar, view = window.library_search, window.library_list
+    order = [mod.key for mod in installed]
+    window.handle_drop("library", {"side": "library", "values": [order[0]]}, 4)
+    assert window.library_keys == order
+    bar.set_order("manual")
+    filter_list(bar, "Shown")
+    assert view.count() == 3
+    boundary = view.boundary_at(view.item(2), False)
+    window.handle_drop("library", {"side": "library", "values": [order[0]]}, boundary)
+    expected = [order[i] for i in (1, 2, 3, 0, 4, 5)]
+    assert window.library_keys == expected
+    assert not window.dirty
+    bar.clear_filters()
+    bar.set_order("name_desc")
+    assert window.library_keys == order[::-1]
+    newcomers = [replace(installed[0], name="00 New", path=str(tmp_path / "new"))]
+    window.on_scan_completed(Discovery(), ScanResult(mods=installed[:1] + installed[2:] + newcomers))
+    bar.set_order("manual")
+    assert window.library_keys == expected[1:] + [newcomers[0].key]
+    window.on_scan_completed(Discovery(), ScanResult(mods=installed + newcomers))
+    assert window.library_keys == expected + [newcomers[0].key]
+    restarted = make_window(qtbot, tmp_path, installed + newcomers)
+    assert restarted.library_search.order == "manual" and restarted.library_keys == window.library_keys
 
 
 def test_library_context_can_locate_grouped_mod_and_match_pending_entry(qtbot, tmp_path, mods, monkeypatch):

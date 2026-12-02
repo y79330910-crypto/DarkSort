@@ -9,7 +9,7 @@ from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 
 from darksort.file_replacements import game_installation
-from darksort.models import Source
+from darksort.models import MAX_LOCAL_TITLE_BYTES, Source
 from darksort.resource_import import contained_path, is_redirect
 from darksort.scanning.metadata import MAX_PROJECT_SIZE, parse_mod
 from darksort.search import search_text, unique_title
@@ -65,14 +65,20 @@ def existing_titles(parent: Path):
     for child in parent.iterdir():
         if not child.name.startswith(".") and child.is_dir() and not is_redirect(child.lstat()):
             title = parse_mod(child, Source.LOCAL).project_title
-            if title:
-                yield title
+            if title.strip():
+                try:
+                    yield title.encode("utf-8")[:MAX_LOCAL_TITLE_BYTES].decode("utf-8")
+                except UnicodeDecodeError:
+                    # A name cut inside a character cannot match a new UTF-8 title.
+                    continue
 
 
 def create_blank(parent: Path, title: str, description="", *, manual=False) -> Path:
     title = title.strip()
     if not 0 < len(title) <= 120 or any(ord(char) < 32 for char in title):
         raise ValueError("请输入 1–120 个字符的名称。")
+    if not manual and len(title.encode("utf-8")) > MAX_LOCAL_TITLE_BYTES:
+        raise ValueError(f"Mod 标题最多 {MAX_LOCAL_TITLE_BYTES} 个 UTF-8 字节，请缩短名称。")
     parent.mkdir(parents=True, exist_ok=True)
     check_folder(parent)
     name = folder_name(title)
@@ -118,7 +124,7 @@ def copy_workshop_to_local(mod, parent: Path) -> Path:
     check_folder(parent)
     if parent.is_relative_to(source) or source.is_relative_to(parent):
         raise ValueError("目标目录必须与创意工坊安装目录分开。")
-    title = unique_title((mod.project_title or mod.name)[:120], existing_titles(parent))
+    title = unique_title(mod.name.strip(), existing_titles(parent), utf8_limit=MAX_LOCAL_TITLE_BYTES)
     directory = unique_title(folder_name(title), (item.name for item in parent.iterdir()), limit=80)
     destination = parent / directory
     snapshot = tree_snapshot(source)
