@@ -1,4 +1,4 @@
-DarkSort 0.20.0 · 暗黑地牢 1 Mod 管理器
+DarkSort 0.20.1 · 暗黑地牢 1 Mod 管理器
 
 安装版可从桌面或开始菜单运行。便携版请完整解压 DarkSort 文件夹并保留 _internal，然后运行 DarkSort.exe。
 
@@ -32,8 +32,8 @@ Ctrl+Z 撤销当前方案的编辑，Ctrl+Y 或 Ctrl+Shift+Z 重做。也可从�
 同名路径待确认的情况在「待核实」里。用「忽略…」收起单条或一类，通过「已忽略」恢复。
 「视图」可选择夜幕蓝等主题。
 
-DarkSort 按 GPL-3.0 分发，完整条款见随包提供的 LICENSE。
-对应版本的源代码见 https://github.com/y79330910-crypto/DarkSort/tree/v0.20.0
+DarkSort 按 GPL-3.0 分发，完整条款见 _internal/darksort/assets/DarkSort-LICENSE.txt。
+对应版本的源代码见 https://github.com/y79330910-crypto/DarkSort/tree/v0.20.1
 
 点主界面「AI 助手」打开独立面板。可以直接提问、附日志或选择 AI 排序。
 冲突卡片的「问 AI」会把当前说明附进去。使用「发送预览」核对资料，再点发送。
