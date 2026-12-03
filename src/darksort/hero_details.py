@@ -13,6 +13,9 @@ from darksort.hero_localization import resource_bytes
 
 MAX_GAME_DATA = 8 * 1024 * 1024
 TOKENS = re.compile(r'//[^\r\n]*|#[^\r\n]*|"((?:[^"\\]|\\.)*)"|([^\s"]+)')
+# Compiled strings store six encoded bytes after the open color tag.
+DESCRIPTION_COLOR = re.compile(r"<c>[\x01-\x7f]{6}|</c>|\{colour_(?:start\|[^}\r\n]*|end)\}")
+DESCRIPTION_FORMAT = re.compile(r"%(?:\d+\$)?[-+#0]*\d*(?:\.\d+)?[diouxXeEfFgGsc](?![A-Za-z])")
 type Fields = dict[str, tuple[str, ...]]
 type Record = tuple[str, Fields]
 type Facts = tuple[tuple[str, str], ...]
@@ -83,9 +86,12 @@ EFFECT_FIELDS = {
     "push": "击退",
     "pull": "拉近",
     "light": "火把",
+    "torch_increase": "火把提高",
+    "torch_decrease": "火把降低",
     "initiative_change": "行动顺序",
     "set_mode": "切换姿态",
     "monstertype": "对目标种族",
+    "keyStatus": "目标状态要求",
     "damage_low_multiply": "最小伤害修正",
     "damage_high_multiply": "最大伤害修正",
     "damage_low_add": "最小伤害",
@@ -109,6 +115,7 @@ CAMP_EFFECTS = {
     "reduce_torch": ("降低火把", False),
     "loot": ("获得物品", False),
 }
+MODE_NAMES = {"human": "人形", "beast": "兽形"}
 MONSTER_TYPES = {"beast": "野兽", "human": "人类", "eldritch": "异魔", "unholy": "邪秽"}
 BUFF_CONDITIONS = {
     "meleeonly": "近战技能",
@@ -119,6 +126,18 @@ BUFF_CONDITIONS = {
     "skill": "使用技能",
     "monsterType": "对目标种族",
     "has_item_id": "携带物品",
+}
+CONDITION_STATES = {
+    "bleeding": "流血",
+    "poisoned": "腐蚀",
+    "stunned": "眩晕",
+    "tagged": "被标记",
+}
+KNOWN_DURATIONS = {
+    "combat_end": "战斗结束时结算",
+    "quest_end": "任务结束时移除",
+    "quest_complete": "完成任务时移除",
+    "activity_end": "活动结束时移除",
 }
 TRINKET_TRIGGERS = {
     "attack_skill_additional_effects": "攻击时追加",
@@ -134,18 +153,33 @@ class EquipmentLevel:
 
 
 @dataclass(frozen=True, slots=True)
+class Modifier:
+    label: str = ""
+    change: str = ""
+    condition: str = ""
+    duration: str = ""
+    description: str = ""
+    details: str = ""
+    visible: bool = True
+    tooltip_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Effect:
     name: str
     facts: Facts = ()
     buffs: tuple[str, ...] = ()
-    modifiers: tuple[str, ...] = ()
+    modifiers: tuple[Modifier, ...] = ()
     amount: str = ""
+    visible: bool = True
+    camp_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class SkillLevel:
     fields: Fields
     effects: tuple[Effect, ...] = ()
+    modes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +203,7 @@ class Trinket:
     asset: LocalAsset
     triggers: tuple[tuple[str, tuple[str, ...]], ...] = ()
     name: str = ""
-    modifiers: tuple[str, ...] = ()
+    modifiers: tuple[Modifier, ...] = ()
     triggered_effects: tuple[tuple[str, Effect], ...] = ()
     icon: LocalAsset | None = None
 
@@ -349,11 +383,22 @@ def camping_effect(row: dict) -> Effect:
                 conditions.append(condition)
         if conditions := [condition for condition in conditions if condition]:
             facts.append(("条件", "、".join(conditions)))
+    camp_text = ""
+    if kind in CAMP_EFFECTS:
+        if kind == "health_heal_max_health_percent":
+            camp_text = f"恢复最大生命值的 {shown}" if shown else ""
+        elif kind == "health_damage_max_health_percent":
+            camp_text = f"扣除最大生命值的 {shown}" if shown else ""
+        elif kind == "loot":
+            camp_text = label
+        else:
+            camp_text = " ".join(filter(None, (label, shown)))
     return Effect(
         " ".join(filter(None, (label, shown))) if kind != "buff" else label,
         tuple(facts),
         (subtype,) if kind == "buff" and subtype else (),
         amount=amount if kind == "buff" else "",
+        camp_text=camp_text,
     )
 
 
@@ -384,7 +429,7 @@ def combat_effect(fields: Fields) -> Effect:
     name = value(fields, "name")
     facts = []
     for key, label in EFFECT_FIELDS.items():
-        if field := value(fields, key):
+        if field := " ".join(fields.get(key, ())):
             if key == "monstertype":
                 field = MONSTER_TYPES.get(field, field)
             facts.append((label, field))
@@ -395,6 +440,11 @@ def combat_effect(fields: Fields) -> Effect:
         "clear_dotpoison": "清除腐蚀",
         "riposte": "反击",
         "mark": "标记",
+        "tag": "标记",
+        "guard": "守护",
+        "unstealth": "破除潜行",
+        "clear_riposte": "解除反击",
+        "clear_debuff": "清除减益",
     }
     for key, label in switches.items():
         if value(fields, key).casefold() not in ("", "0", "false"):
@@ -435,7 +485,9 @@ def combat_effect(fields: Fields) -> Effect:
         facts.append(("触发", "命中时"))
     elif hit == "false" and miss == "true":
         facts.append(("触发", "未命中时"))
-    return Effect(name, tuple(facts), buffs)
+    return Effect(
+        name, tuple(facts), buffs, visible=value(fields, "has_description").casefold() != "false"
+    )
 
 
 def effect_library(assets: list[LocalAsset], needed: set[str], issues: list[str], cancelled):
@@ -462,14 +514,69 @@ def buff_library(assets: list[LocalAsset], needed: set[str], issues: list[str], 
     return result
 
 
-def describe_buff(row: dict, amount: str = "") -> str:
+def duration_text(amount: str, kind: str) -> str:
+    if kind == "combat_end" and amount.isascii() and amount.isdecimal() and amount.strip("0"):
+        return f"持续 {amount} 场战斗"
+    if kind in KNOWN_DURATIONS:
+        return KNOWN_DURATIONS[kind]
+    if kind in ("", "after_round") and amount.isascii() and amount.isdecimal():
+        return f"持续 {amount} 回合" if amount.strip("0") else ""
+    return "持续时间见详细数据" if amount or kind else ""
+
+
+def condition_text(rule: str, condition: str, inverted: bool) -> str:
+    if rule == "firstroundonly":
+        return "首回合后" if inverted else "仅首回合"
+    if rule in ("meleeonly", "rangedonly"):
+        name = BUFF_CONDITIONS[rule]
+        return f"使用{name}以外的技能时" if inverted else f"使用{name}时"
+    if rule in ("lightbelow", "lightabove") and condition:
+        operators = ("低于", "及以上") if rule == "lightbelow" else ("高于", "及以下")
+        return f"火把 {condition} {operators[1]}" if inverted else f"火把{operators[0]} {condition}"
+    if rule == "actorStatus" and condition in CONDITION_STATES:
+        marker = CONDITION_STATES[condition]
+        if condition == "tagged":
+            return f"面对{'未' if inverted else ''}{marker}的敌人时"
+        return f"面对{'未' if inverted else ''}处于{marker}状态的敌人时"
+    if rule == "monsterType" and condition in MONSTER_TYPES.values():
+        return f"面对{'非' if inverted else ''}{condition}敌人时"
+    if rule == "riposte":
+        return "未开启反击时" if inverted else "开启反击时"
+    if rule == "is_guarded":
+        return "未受到守护时" if inverted else "受到守护时"
+    if rule == "is_guarding":
+        return "未守护队友时" if inverted else "守护队友时"
+    if rule == "at_deaths_door":
+        return "未处于濒死状态时" if inverted else "濒死时"
+    return "满足特定条件时"
+
+
+def description_keys(row: dict) -> tuple[str, ...]:
+    kind, subtype = attr(row, "stat_type"), attr(row, "stat_sub_type")
+    keys = [f"buff_description_{attr(row, 'id')}"]
+    if kind:
+        keys.insert(0, f"buff_stat_tooltip_{kind}" + (f"_{subtype}" if subtype else ""))
+    return tuple(keys)
+
+
+def clean_description(text: str) -> str:
+    text = DESCRIPTION_COLOR.sub("", text).replace("%%", "\0")
+    if DESCRIPTION_FORMAT.search(text):
+        return ""
+    text = text.replace("\0", "%")
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def describe_buff(row: dict, amount: str = "") -> Modifier:
     kind, subtype = attr(row, "stat_type"), attr(row, "stat_sub_type")
     amount = amount or attr(row, "amount")
     if kind == "resistance":
-        label = RESISTANCES.get(subtype, subtype)
+        label = RESISTANCES.get(subtype, "")
+        raw_label = label or subtype
         shown = percent(amount, signed=True)
     elif kind in ("combat_stat_add", "combat_stat_multiply"):
-        label = STATS.get(subtype, subtype)
+        label = STATS.get(subtype, "")
+        raw_label = label or subtype
         if kind == "combat_stat_multiply" or subtype in (
             "attack_rating",
             "defense_rating",
@@ -480,12 +587,11 @@ def describe_buff(row: dict, amount: str = "") -> str:
         else:
             shown = signed_number(amount)
     else:
-        label = PERCENT_BUFFS.get(
-            kind,
-            "治疗量" if kind == "hp_heal_amount" else " / ".join(filter(None, (kind, subtype))),
-        )
+        label = PERCENT_BUFFS.get(kind, "治疗量" if kind == "hp_heal_amount" else "")
+        raw_label = label or " / ".join(filter(None, (kind, subtype)))
         shown = percent(amount, signed=True) if kind in PERCENT_BUFFS else signed_number(amount)
-    details = [" ".join(filter(None, (label or attr(row, "id"), shown)))]
+    details = [" ".join(filter(None, (raw_label or attr(row, "id"), shown)))]
+    condition = ""
     rule = attr(row, "rule_type")
     if rule and rule != "always":
         data = row.get("rule_data")
@@ -498,11 +604,23 @@ def describe_buff(row: dict, amount: str = "") -> str:
             condition = attr(data, "float")
         if rule == "monsterType":
             condition = MONSTER_TYPES.get(condition, condition)
-        prefix = "条件取反" if row.get("is_false_rule") is True else "条件"
+        inverted = row.get("is_false_rule") is True
+        prefix = "条件取反" if inverted else "条件"
         details.append(" ".join(filter(None, (prefix, BUFF_CONDITIONS.get(rule, rule), condition))))
-    if duration := attr(row, "duration"):
-        details.append(" ".join(filter(None, ("持续", duration, attr(row, "duration_type")))))
-    return " · ".join(details)
+        condition = condition_text(rule, condition, inverted)
+    duration, duration_kind = attr(row, "duration"), attr(row, "duration_type")
+    if duration or duration_kind:
+        details.append(" ".join(filter(None, ("持续", duration, duration_kind))))
+    if key := attr(row, "id"):
+        details.append(key)
+    return Modifier(
+        label=label,
+        change=shown,
+        condition=condition,
+        duration=duration_text(duration, duration_kind),
+        details=" · ".join(details),
+        visible=row.get("has_description") is not False,
+    )
 
 
 def signed_number(text: str) -> str:
@@ -550,12 +668,25 @@ def effect_by_name(name: str, effects: dict[str, Effect]) -> Effect:
     return effects.get(name) or Effect(name, (("状态", "未找到效果定义"),))
 
 
+def resolve_modifier(key: str, buffs: dict[str, dict], local_description, amount="") -> Modifier:
+    if row := buffs.get(key):
+        modifier = describe_buff(row, amount)
+        if modifier.label:
+            return modifier
+        description = local_description(description_keys(row))
+        return replace(
+            modifier,
+            description=description,
+            tooltip_only=bool(description and attr(row, "stat_type") == "upgrade_discount"),
+        )
+    description = local_description((f"buff_description_{key}",))
+    details = " ".join(filter(None, (key, amount)))
+    return Modifier(description=description, details=details)
+
+
 def resolve_effect(effect: Effect, buffs: dict[str, dict], local_description) -> Effect:
     modifiers = tuple(
-        describe_buff(buffs[key], effect.amount)
-        if key in buffs
-        else (local_description(key, effect.amount) or " ".join(filter(None, (key, effect.amount))))
-        for key in effect.buffs
+        resolve_modifier(key, buffs, local_description, effect.amount) for key in effect.buffs
     )
     return replace(effect, modifiers=modifiers)
 
@@ -569,5 +700,10 @@ def effects_for_skill(
             effect_by_name(name, effects) for name in level.fields.get("effect", ())
         )
         resolved = [resolve_effect(effect, buffs, local_description) for effect in entries]
-        levels.append(replace(level, effects=tuple(resolved)))
+        modes = tuple(
+            MODE_NAMES.get(mode)
+            or local_description((f"str_skill_mode_info_{mode}",)).strip("<>：: ")
+            for mode in level.fields.get("valid_modes", ())
+        )
+        levels.append(replace(level, effects=tuple(resolved), modes=modes))
     return replace(skill, levels=tuple(levels))

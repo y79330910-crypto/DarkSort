@@ -12,6 +12,7 @@ from darksort.models import Mod, ProfileEntry, ScanResult, Source
 from darksort.profiles import resolve_entries
 from darksort.scanning.discovery import Discovery
 from darksort.search import ModLocation
+from darksort.ui.hero_details import SkillPanel, TrinketPanel
 from darksort.ui.main_window import MainWindow
 
 
@@ -91,7 +92,7 @@ def test_local_catalog_discovers_dlc_and_layers_replacement_textures(tmp_path):
     assert any("上方皮肤（未启用）" in look.label for look in disabled.appearances)
 
 
-def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
+def test_catalog_reads_level_effects_and_class_locked_trinkets(qtbot, tmp_path):
     game = tmp_path / "game"
     write(
         game,
@@ -100,14 +101,17 @@ def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
         'weapon: .name "tester_weapon_0" .dmg 3 5 .spd 2\n'
         'armour: .name "tester_armour_0" .hp 18 .spd 1\n'
         'armour: .name "tester_armour_1" .hp 24 .spd 2\n'
-        'combat_skill: .id "hit" .level 0 .launch 12 .target @~23 .effect "test_dot"\n'
+        'combat_skill: .id "hit" .level 0 .launch 12 .target @~23 .valid_modes testbeast '
+        '.effect "test_dot" "engine_bookkeeping"\n'
         'combat_skill: .id "hit" .level 1 .launch 12 .target ~23 .effect "unknown"',
     )
     write(game, "heroes/tester/tester.art.darkest", 'combat_skill: .id "hit" .anim "attack"')
     write(
         game,
         "effects/base.effects.darkest",
-        'effect: .name "test_dot" .target target .chance 110% .dotbleed 3 .duration 2 .buff_ids "badge"',
+        'effect: .name "test_dot" .target target .chance 110% .dotbleed 3 .duration 2 '
+        '.on_hit true .on_miss false .buff_ids "badge" "custom"\n'
+        'effect: .name "engine_bookkeeping" .target performer .health_damage 987 .has_description false',
     )
     write(
         game,
@@ -146,7 +150,23 @@ def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
                         "amount": 0.04,
                         "rule_type": "firstroundonly",
                         "is_false_rule": True,
-                    }
+                    },
+                    {
+                        "id": "custom",
+                        "stat_type": "upgrade_discount",
+                        "stat_sub_type": "life_force",
+                    },
+                    *(
+                        {
+                            "id": f"damage_{bound}",
+                            "stat_type": "combat_stat_multiply",
+                            "stat_sub_type": f"damage_{bound}",
+                            "amount": -0.33,
+                            "rule_type": "actorStatus",
+                            "rule_data": {"string": "poisoned"},
+                        }
+                        for bound in ("low", "high")
+                    ),
                 ]
             }
         ),
@@ -161,7 +181,7 @@ def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
                         "id": "badge",
                         "hero_class_requirements": ["tester"],
                         "rarity": "rare",
-                        "buffs": ["badge"],
+                        "buffs": ["badge", "custom", "damage_low", "damage_high"],
                         "attack_skill_additional_effects": ["test_dot"],
                     },
                     {"id": "general", "hero_class_requirements": [], "rarity": "common"},
@@ -175,6 +195,15 @@ def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
         loc2("str_inventory_title_trinketbadge", "训练纹章"),
     )
     write(game, "localization/rarities_schinese.loc2", loc2("trinket_rarity_rare", "稀有"))
+    write(
+        game,
+        "localization/effects_schinese.loc2",
+        loc2(
+            "buff_stat_tooltip_upgrade_discount_life_force",
+            "获得4%%<c>ABCDE\x7f生命之力</c>\r\n<提示>",
+        ),
+    )
+    write(game, "localization/modes_schinese.loc2", loc2("str_skill_mode_info_testbeast", "<猛兽>"))
     png(game, "panels/icons_equip/trinket/inv_trinket+badge.png", "orange")
     (hero,) = build_catalog(game, (), ()).heroes
     assert dict(hero.stats)["伤害"] == "3–5"
@@ -183,11 +212,15 @@ def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
     hit, rest = hero.skills
     assert hit.actions == ("attack",)
     assert hit.levels[0].fields["target"] == ("@~23",)
-    (effect,) = hit.levels[0].effects
+    effect, hidden = hit.levels[0].effects
+    assert not hidden.visible
     assert ("流血伤害", "3") in effect.facts
     assert ("配置概率", "110%") in effect.facts
     assert ("持续", "2") in effect.facts
-    assert effect.modifiers == ("闪避 +4% · 条件取反 首回合",)
+    dodge, custom = effect.modifiers
+    assert (dodge.label, dodge.change, dodge.condition) == ("闪避", "+4%", "首回合后")
+    assert "条件取反 首回合" in dodge.details
+    assert custom.description == "获得4%生命之力\n<提示>"
     assert hit.levels[1].effects[0].facts == (("状态", "未找到效果定义"),)
     assert rest.levels[0].effects[0].name == "恢复最大生命 25%"
     assert ("目标", "全队") in rest.levels[0].effects[0].facts
@@ -195,8 +228,41 @@ def test_catalog_reads_level_effects_and_class_locked_trinkets(tmp_path):
     (item,) = hero.trinkets
     assert (item.name, item.rarity) == ("训练纹章", "稀有")
     assert item.icon.path().name == "inv_trinket+badge.png"
-    assert item.modifiers == effect.modifiers
+    assert item.modifiers[:2] == effect.modifiers
     assert item.triggered_effects == (("攻击时追加", effect),)
+
+    skills = SkillPanel()
+    trinkets = TrinketPanel()
+    qtbot.addWidget(skills)
+    qtbot.addWidget(trinkets)
+    skills.set_skills(hero.skills)
+    text = skills.detail.toPlainText()
+    assert "施加流血，每回合 3 点伤害" in text
+    assert "命中时 · 基础概率 110% · 持续 2 回合" in text
+    assert "首回合后" in text
+    assert "获得4%生命之力\n<提示>" in text
+    assert "姿态限制 · 猛兽" in text
+    assert "test_dot" not in text and "987" not in text and "%<c>" not in text
+    skills.details.click()
+    text = skills.detail.toPlainText()
+    assert all(
+        value in text for value in ("test_dot", "engine_bookkeeping", "987", "动作 · attack")
+    )
+    skills.details.click()
+    skills.level.setCurrentIndex(1)
+    assert skills.detail.toPlainText() == "效果配置可在详细数据中查看"
+    skills.table.setCurrentCell(1, 0)
+    assert "恢复最大生命值的 25%" in skills.detail.toPlainText()
+    trinkets.set_items(hero.trinkets)
+    text = trinkets.detail.toPlainText()
+    assert "攻击时追加" in text
+    assert text.count("伤害 -33%") == 1 and "最小伤害" not in text
+    assert "面对处于腐蚀状态的敌人时" in text
+    trinkets.details.click()
+    assert (
+        "damage_low" in trinkets.detail.toPlainText()
+        and "damage_high" in trinkets.detail.toPlainText()
+    )
 
 
 def test_mod_menu_skill_action_and_original_compare_use_exact_resources(qtbot, tmp_path):

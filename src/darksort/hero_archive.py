@@ -16,8 +16,9 @@ from darksort.hero_details import (
     Trinket,
     buff_library,
     camping_skills,
+    clean_description,
     combat_skills,
-    describe_buff,
+    description_keys,
     effect_by_name,
     effect_library,
     effects_for_skill,
@@ -25,6 +26,7 @@ from darksort.hero_details import (
     equipment_stats,
     read_records,
     resolve_effect,
+    resolve_modifier,
     trinket_library,
     value,
 )
@@ -422,6 +424,9 @@ def build_catalog(
             needed.update(skill_keys(hero_id, skill))
             for level in skill.levels:
                 effect_ids.update(level.fields.get("effect", ()))
+                needed.update(
+                    f"str_skill_mode_info_{mode}" for mode in level.fields.get("valid_modes", ())
+                )
                 for effect in level.effects:
                     buff_ids.update(effect.buffs)
         looks = appearances(
@@ -474,6 +479,9 @@ def build_catalog(
         if content.buffs
     }
     needed.update(f"buff_description_{key}" for key in buff_ids)
+    for library in (primary_buffs, *extra_buffs.values()):
+        for row in library.values():
+            needed.update(description_keys(row))
     localized = {
         content.path: read_names(content.names, needed, issues, cancelled)
         for content in [*primary, *personal]
@@ -499,11 +507,14 @@ def build_catalog(
         effects = {**primary_effects, **extra_effects.get(own.path, {})} if own else primary_effects
         buffs = {**primary_buffs, **extra_buffs.get(own.path, {})} if own else primary_buffs
 
-        def describe_local(key, amount=""):
-            description = local_name(providers, (f"buff_description_{key}",), LANGUAGES)
-            if description and amount:
-                return f"{description} · 配置数值 {amount}"
-            return description
+        def describe_local(keys):
+            for lang in LANGUAGES:
+                for provider in providers:
+                    entries = localized.get(provider.path, {})
+                    for key in keys:
+                        if description := clean_description(entries.get((lang, key), "")):
+                            return description
+            return ""
 
         skills = tuple(
             replace(
@@ -522,10 +533,7 @@ def build_catalog(
                         rarity=local_name(providers, (f"trinket_rarity_{item.rarity}",), LANGUAGES)
                         or item.rarity,
                         modifiers=tuple(
-                            describe_buff(buffs[key])
-                            if key in buffs
-                            else describe_local(key) or key
-                            for key in item.buff_ids
+                            resolve_modifier(key, buffs, describe_local) for key in item.buff_ids
                         ),
                         triggered_effects=tuple(
                             (

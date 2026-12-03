@@ -9,31 +9,21 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QLabel,
-    QPlainTextEdit,
+    QPushButton,
     QSizePolicy,
     QSplitter,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from darksort.hero_details import value
+from darksort.hero_descriptions import Section, skill_overview, trinket_overview
+from darksort.hero_details import Effect, value
 from darksort.ui.conflict_dialog import plain_label
 from darksort.ui.spine_preview import combo, portrait_image
 from darksort.ui.workspace_dock import data_table, fill_table
 
 SKILL_KIND = {"combat_skill": "战斗", "combat_move_skill": "移动", "camping_skill": "扎营"}
-SKILL_FIELDS = (
-    ("type", "类型"),
-    ("atk", "命中"),
-    ("dmg", "伤害修正"),
-    ("crit", "暴击修正"),
-    ("heal", "治疗"),
-    ("move", "移动"),
-    ("cost", "消耗"),
-    ("use_limit", "使用次数"),
-    ("per_battle_limit", "每场次数"),
-    ("valid_modes", "姿态"),
-)
 RANK_CODE = re.compile(r"([@~?]*)([1-4]*)")
 
 
@@ -45,15 +35,39 @@ def fact_text(facts) -> str:
     return " · ".join(f"{label} {text}" for label, text in facts)
 
 
-def effect_text(effect) -> str:
-    return "\n".join(filter(None, (effect.name, fact_text(effect.facts), *effect.modifiers)))
+def effect_text(effect: Effect) -> str:
+    return "\n".join(
+        filter(None, (effect.name, fact_text(effect.facts), *(m.details for m in effect.modifiers)))
+    )
 
 
-def detail_text() -> QPlainTextEdit:
-    detail = QPlainTextEdit(readOnly=True)
+def detail_text() -> QTextBrowser:
+    detail = QTextBrowser(openLinks=False, openExternalLinks=False)
     detail.setMinimumHeight(95)
     detail.setTabChangesFocus(True)
     return detail
+
+
+def details_button() -> QPushButton:
+    button = QPushButton("详细数据", checkable=True, autoDefault=False, objectName="quiet")
+    button.toggled.connect(lambda checked: button.setText("简明介绍" if checked else "详细数据"))
+    return button
+
+
+def set_overview(detail: QTextBrowser, sections: tuple[Section, ...], empty: str):
+    if not sections:
+        detail.setPlainText(empty)
+        return
+    paragraphs = []
+    for heading, lines in sections:
+        if heading:
+            paragraphs.append(f'<p style="margin: 6px 0 3px"><b>{escape(heading)}</b></p>')
+        for text, note in lines:
+            body = escape(text).replace("\n", "<br>")
+            if note:
+                body += f"<br><small>{escape(note)}</small>"
+            paragraphs.append(f'<p style="margin: 2px 0 6px">{body}</p>')
+    detail.setHtml("".join(paragraphs))
 
 
 def list_and_detail(parent, table, detail):
@@ -101,7 +115,7 @@ class RankRow(QWidget):
             cell.setToolTip(f"{rank} 号位")
             cell.setVisible(bool(ranks))
         if not match:
-            caption = f"配置 {code}"
+            caption = "站位见详细数据"
         elif target and ranks:
             mode = "随机" if "?" in flags else ("多目标" if "~" in flags else "单体")
             caption = f"{'友方' if '@' in flags else '敌方'} · {mode}"
@@ -124,7 +138,10 @@ def level_label(level, skill_kind):
     )
     if skill_kind == "camping_skill" and not number:
         return "扎营"
-    modes = value(level.fields, "valid_modes")
+    mode_ids = level.fields.get("valid_modes", ())
+    modes = "、".join(
+        name or code for name, code in zip(level.modes or mode_ids, mode_ids, strict=True)
+    )
     return f"{label} · {modes}" if modes else label
 
 
@@ -150,6 +167,8 @@ class SkillPanel(QWidget):
         self.action = plain_label("", "muted")
         self.action.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.detail = detail_text()
+        self.details = details_button()
+        self.details.toggled.connect(self.show_level)
 
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -157,6 +176,7 @@ class SkillPanel(QWidget):
         header = QHBoxLayout()
         header.addWidget(self.title, 1)
         header.addWidget(self.level)
+        header.addWidget(self.details)
         layout.addLayout(header)
         layout.addWidget(self.launch)
         layout.addWidget(self.target)
@@ -200,10 +220,7 @@ class SkillPanel(QWidget):
         skill = self.records[row] if 0 <= row < len(self.records) else None
         self.title.setText(skill.name if skill else "没有技能记录")
         self.title.setToolTip(tooltip(skill.name) if skill else "")
-        self.action.setText(
-            "动作 · " + " / ".join(skill.actions) if skill and skill.actions else ""
-        )
-        self.action.setVisible(bool(skill and skill.actions))
+        self.action.hide()
         with QSignalBlocker(self.level):
             self.level.clear()
             if skill:
@@ -217,6 +234,7 @@ class SkillPanel(QWidget):
         show_ranks = bool(skill and level and skill.kind != "camping_skill")
         self.launch.setVisible(show_ranks)
         self.target.setVisible(show_ranks)
+        self.details.setVisible(bool(skill and level))
         if not skill or not level:
             self.detail.clear()
             return
@@ -227,12 +245,16 @@ class SkillPanel(QWidget):
                 target=True,
                 allows_self=value(level.fields, "self_target_valid").casefold() == "true",
             )
-        facts = fact_text(
-            (label, text) for key, label in SKILL_FIELDS if (text := value(level.fields, key))
-        )
-        blocks = [facts] if facts else []
-        blocks.extend(effect_text(effect) for effect in level.effects)
-        self.detail.setPlainText("\n\n".join(blocks))
+        if self.details.isChecked():
+            fields = "\n".join(f"{key} {' '.join(values)}" for key, values in level.fields.items())
+            action = f"动作 · {' / '.join(skill.actions)}" if skill.actions else ""
+            blocks = (fields, *(effect_text(effect) for effect in level.effects), action)
+            self.detail.setPlainText("\n\n".join(filter(None, blocks)))
+        else:
+            empty = (
+                "效果配置可在详细数据中查看" if level.effects else "此等级没有可显示的效果或数值"
+            )
+            set_overview(self.detail, skill_overview(level), empty)
 
     def play_skill(self, row, _column):
         if 0 <= row < len(self.records):
@@ -241,9 +263,9 @@ class SkillPanel(QWidget):
                 self.play_requested.emit(skill)
 
     def show_playback(self, name: str, configured: tuple[str, ...]):
-        self.action.setText(
-            f"动作 · {name}" if name else "此外观没有对应动作 · " + " / ".join(configured)
-        )
+        self.action.setText("当前外观缺少该技能的动作")
+        self.action.setToolTip(tooltip(" / ".join(configured)))
+        self.action.setVisible(not name and bool(configured))
 
 
 class TrinketPanel(QWidget):
@@ -254,6 +276,8 @@ class TrinketPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.currentCellChanged.connect(self.select)
         self.detail = detail_text()
+        self.details = details_button()
+        self.details.toggled.connect(self.show_description)
         self.title = plain_label("", "section")
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.image = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
@@ -264,6 +288,7 @@ class TrinketPanel(QWidget):
         header = QHBoxLayout()
         header.addWidget(self.image)
         header.addWidget(self.title, 1)
+        header.addWidget(self.details)
         layout.addLayout(header)
         layout.addWidget(self.detail, 1)
         list_and_detail(self, self.table, body)
@@ -279,21 +304,14 @@ class TrinketPanel(QWidget):
     def select(self, row, *_):
         trinket = self.records[row] if 0 <= row < len(self.records) else None
         self.title.setText(trinket.name if trinket else "没有职业限定饰品")
+        self.title.setToolTip(tooltip(trinket.name) if trinket else "")
+        self.detail.setToolTip(tooltip(trinket.asset.relative) if trinket else "")
+        self.details.setVisible(trinket is not None)
         self.image.clear()
         self.image.hide()
+        self.show_description()
         if trinket is None:
-            self.detail.clear()
             return
-        self.title.setToolTip(tooltip(trinket.name))
-        facts = (("来源", trinket.source), ("适用职业", "、".join(trinket.classes)), *trinket.facts)
-        if trinket.rarity:
-            facts = (("稀有度", trinket.rarity), *facts)
-        details = [fact_text(facts), "\n".join(trinket.modifiers), trinket.id]
-        details[2:2] = (
-            f"{when} · {effect_text(effect)}" for when, effect in trinket.triggered_effects
-        )
-        self.detail.setPlainText("\n\n".join(filter(None, details)))
-        self.detail.setToolTip(tooltip(trinket.asset.relative))
         if trinket.icon:
             try:
                 image = portrait_image(trinket.icon)
@@ -308,3 +326,25 @@ class TrinketPanel(QWidget):
                     self.image.show()
             except (OSError, ValueError):
                 pass
+
+    def show_description(self):
+        row = self.table.currentRow()
+        trinket = self.records[row] if 0 <= row < len(self.records) else None
+        if trinket is None:
+            self.detail.clear()
+            return
+        if not self.details.isChecked():
+            set_overview(self.detail, trinket_overview(trinket), "没有效果记录")
+            return
+        facts = (
+            ("来源", trinket.source),
+            ("稀有度", trinket.rarity),
+            ("适用职业", "、".join(trinket.classes)),
+            *trinket.facts,
+        )
+        modifiers = "\n".join(m.details for m in trinket.modifiers)
+        triggers = tuple(
+            f"{when}\n{effect_text(effect)}" for when, effect in trinket.triggered_effects
+        )
+        details = (fact_text((k, v) for k, v in facts if v), modifiers, *triggers, trinket.id)
+        self.detail.setPlainText("\n\n".join(filter(None, details)))
