@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from darksort.classification import Category
 from darksort.search import ModLocation, SearchRecord, search_text
-from darksort.settings import LIBRARY_ORDERS
+from darksort.settings import DEFAULT_LIBRARY_SORT, LIBRARY_ORDERS
 from darksort.ui.theme import icon
 from darksort.workshop import workshop_link_id
 
@@ -56,7 +56,7 @@ class ListSearchBar(QFrame):
         self.texts = {"locate": "", "filter": ""}
         self.filter_query = ""
         self.conditions: dict[str, str] = {}
-        self.order = "name"
+        self.order = DEFAULT_LIBRARY_SORT
         self.options = {
             "source": [("workshop", "创意工坊"), ("local", "本地")],
             "category": [(category.value, category.label) for category in Category] + [("other", "待归类")],

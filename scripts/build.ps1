@@ -50,6 +50,9 @@ try {
         --distpath $releaseDir `
         --icon src/darksort/assets/darksort.ico `
         --add-data src/darksort/assets/darksort.ico:darksort/assets `
+        --add-data src/darksort/assets/tianyi-portrait.png:darksort/assets `
+        --add-data src/darksort/assets/dungeon-party.png:darksort/assets `
+        --add-data src/darksort/assets/dungeon-king.png:darksort/assets `
         --add-binary "$winSparkle/WinSparkle.dll:darksort/assets" `
         --add-data "$winSparkle/WinSparkle-LICENSE.txt:darksort/assets" `
         --add-data packaging/update-public-key.txt:darksort/assets `

@@ -1,9 +1,12 @@
+import ctypes
+import sys
 from math import ceil
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRect, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QStyle, QStyleOptionViewItem, QWidget
 
+from darksort.ui import dungeon, tianyi
 from darksort.ui.theme import current_theme, paint_icon
 
 DRAG_HOTSPOT = QPoint(-8, -10)
@@ -13,7 +16,17 @@ ROW_CARD_INSET = QPoint(4, 2)
 
 
 def motion_enabled(widget):
-    return widget.style().styleHint(QStyle.StyleHint.SH_Widget_Animation_Duration) > 0
+    if widget.style().styleHint(QStyle.StyleHint.SH_Widget_Animation_Duration) <= 0:
+        return False
+    if sys.platform != "win32" or not (tianyi.is_tianyi() or dungeon.is_dungeon()):
+        return True
+    # Fusion's animation duration can stay positive when Windows animations are off.
+    enabled = ctypes.c_int()
+    spi_get_client_area_animation = 0x1042
+    checked = ctypes.windll.user32.SystemParametersInfoW(
+        spi_get_client_area_animation, 0, ctypes.byref(enabled), 0
+    )
+    return not checked or bool(enabled.value)
 
 
 def drag_card(widget, title, count, glyph):
@@ -155,15 +168,33 @@ class DropCue(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect()
+        themed = tianyi.is_tianyi()
+        engraved = dungeon.is_dungeon()
         if not self.label:
             painter.fillRect(rect, QColor(theme.surface))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(theme.accent))
-            painter.drawRoundedRect(QRect(2, 2, rect.width() - 4, 2), 1, 1)
+            ink = QColor(dungeon.VERMILION if engraved else theme.accent)
+            painter.setBrush(ink)
+            if engraved and rect.width() >= 18:
+                painter.drawRect(QRect(5, 2, rect.width() - 10, 2))
+                for x in (5, rect.width() - 6):
+                    dungeon.paint_notch(painter, x, 3, 2.7, ink)
+            elif themed and rect.width() >= 18:
+                painter.drawRect(QRect(8, 2, rect.width() - 11, 2))
+                tianyi.paint_jade(painter, 6, 3, 2.9, QColor(theme.accent))
+            else:
+                painter.drawRoundedRect(QRect(2, 2, rect.width() - 4, 2), 1, 1)
         else:
-            color = QColor(theme.muted if self.rejected else theme.accent)
+            accent = dungeon.VERMILION if engraved else theme.accent
+            color = QColor(theme.muted if self.rejected else accent)
             painter.setPen(QPen(color, 1))
-            painter.drawRoundedRect(rect.adjusted(1, 0, -2, -1), 5, 5)
+            bounds = rect.adjusted(1, 0, -2, -1)
+            if engraved:
+                dungeon.paint_plate(painter, bounds)
+            elif themed:
+                tianyi.paint_plate(painter, bounds)
+            else:
+                painter.drawRoundedRect(bounds, 5, 5)
             metrics = painter.fontMetrics()
             if rect.height() >= metrics.height() + 4 and rect.width() >= 40:
                 width = min(rect.width() - 8, metrics.horizontalAdvance(self.label) + 12)
@@ -196,6 +227,15 @@ class DropLanding(QWidget):
         area = rect.adjusted(3, 1, -3, -1).intersected(viewport.rect())
         if area.isEmpty() or not viewport.isVisible() or not motion_enabled(self):
             return
+        duration = LAND_MS
+        if dungeon.is_dungeon():
+            duration = 165
+        elif tianyi.is_tianyi():
+            duration = 155
+        self.animation.setDuration(duration)
+        self.animation.setEasingCurve(
+            QEasingCurve.Type.OutCubic if duration != LAND_MS else QEasingCurve.Type.InQuad
+        )
         self.image = image
         self.image_offset = rect.topLeft() - area.topLeft()
         self.setGeometry(area)
@@ -208,22 +248,37 @@ class DropLanding(QWidget):
         self.hide()
         self.image = None
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange and not self.isHidden():
+            self.stop()
+
     def paintEvent(self, _event):
         strength = self.animation.currentValue()
         theme = current_theme()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        themed = tianyi.is_tianyi()
+        engraved = dungeon.is_dungeon()
         if self.image is not None:
             painter.fillRect(self.rect(), QColor(theme.surface))
-            painter.drawPixmap(self.image_offset + QPoint(0, round(6 * strength ** 5)), self.image)
-        edge = QColor(theme.accent)
+            descent = 0 if themed or engraved else round(6 * strength ** 5)
+            painter.drawPixmap(self.image_offset + QPoint(0, descent), self.image)
+        accent = dungeon.VERMILION if engraved else theme.accent
+        edge = QColor(accent)
         edge.setAlphaF(0.9 * strength)
-        fill = QColor(theme.accent)
+        fill = QColor(accent)
         fill.setAlphaF(0.14 * strength)
         painter.setPen(QPen(edge, 1.5))
         painter.setBrush(fill)
-        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 5, 5)
-        painter.fillRect(QRect(2, 5, 3, self.height() - 10), edge)
+        bounds = self.rect().adjusted(1, 1, -1, -1)
+        if engraved:
+            dungeon.paint_plate(painter, bounds)
+        elif themed:
+            tianyi.paint_plate(painter, bounds)
+        else:
+            painter.drawRoundedRect(bounds, 5, 5)
+            painter.fillRect(QRect(2, 5, 3, self.height() - 10), edge)
         painter.end()
 
 

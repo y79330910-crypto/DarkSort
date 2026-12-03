@@ -6,6 +6,7 @@ from pathlib import Path
 from darksort.storage import atomic_json, read_json
 
 DEFAULT_THEME = "nightfall"
+DEFAULT_LIBRARY_SORT = "manual"
 LIBRARY_ORDERS = (("name", "名称 ↑"), ("name_desc", "名称 ↓"), ("source", "来源"), ("category", "分类"),
                   ("manual", "手动排序"))
 MAX_SETTINGS_BYTES = 64 * 1024 * 1024
@@ -46,7 +47,7 @@ class Settings:
     game_launch_mode: str = "campaign"
     save_backup_directory: str = ""
     previous_backup_directories: list[str] = field(default_factory=list)
-    library_sort: str = "name"
+    library_sort: str = DEFAULT_LIBRARY_SORT
     library_order: list[str] = field(default_factory=list)
 
     @classmethod

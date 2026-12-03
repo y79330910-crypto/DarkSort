@@ -1,4 +1,4 @@
-from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -7,11 +7,13 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QGridLayout,
     QLabel,
+    QListWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from darksort.settings import DEFAULT_THEME
+from darksort.ui import dungeon, tianyi
 from darksort.ui.theme import THEMES, current_theme, paint_icon
 
 
@@ -123,7 +125,15 @@ class ModArtwork(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QColor(theme.accent if self.isEnabled() and (self.underMouse() or self.hasFocus()) else theme.border))
         painter.setBrush(QColor(theme.inset))
-        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 8, 8)
+        bounds = self.rect().adjusted(0, 0, -1, -1)
+        themed = tianyi.is_tianyi()
+        engraved = dungeon.is_dungeon()
+        if engraved:
+            dungeon.paint_plate(painter, bounds, 8)
+        elif themed:
+            tianyi.paint_plate(painter, bounds, 9)
+        else:
+            painter.drawRoundedRect(bounds, 8, 8)
         image = self.images.get(self.path) if self.path else None
         if image and not image.isNull():
             fit = image.scaled(
@@ -139,6 +149,11 @@ class ModArtwork(QAbstractButton):
             painter.setBrush(QColor(theme.raised))
             painter.drawRoundedRect(control, 5, 5)
             paint_icon(painter, control.adjusted(4, 4, -4, -4), "preview", QColor(theme.text))
+        elif engraved:
+            dungeon.paint_ornament(painter, QRectF(bounds).adjusted(13, 0, -13, 0))
+        elif themed:
+            staff = QRectF(bounds).adjusted(12, 0, -12, 0)
+            tianyi.paint_staff(painter, staff)
         else:
             center = self.rect().center()
             paint_icon(
@@ -147,9 +162,79 @@ class ModArtwork(QAbstractButton):
         painter.end()
 
 
+class _Portrait(QWidget):
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        if tianyi.is_tianyi():
+            tianyi.paint_portrait(painter, QRectF(self.rect()))
+        painter.end()
+
+
+class RelationList(QListWidget):
+
+    portrait_changed = Signal()
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.portrait = _Portrait(self.viewport())
+        self.portrait.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.portrait.hide()
+        self._portrait_layout = QTimer(self, singleShot=True)
+        self._portrait_layout.timeout.connect(self.place_portrait)
+        model = self.model()
+        model.rowsInserted.connect(self.queue_portrait)
+        model.rowsRemoved.connect(self.queue_portrait)
+        model.modelReset.connect(self.queue_portrait)
+        self.verticalScrollBar().rangeChanged.connect(self.queue_portrait)
+
+    def queue_portrait(self, *_args):
+        if tianyi.is_tianyi() or not self.portrait.isHidden():
+            self._portrait_layout.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.queue_portrait()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange:
+            self.queue_portrait()
+
+    def place_portrait(self):
+        if not tianyi.is_tianyi() or self.verticalScrollBar().maximum() > 0:
+            self.portrait.hide()
+            self.portrait_changed.emit()
+            return
+        viewport = self.viewport()
+        top = 8
+        if self.count():
+            top = self.visualItemRect(self.item(self.count() - 1)).bottom() + 12
+        size = min(tianyi.PORTRAIT_MAX_SIZE, viewport.width() - 18, viewport.height() - top)
+        if size < 88:
+            self.portrait.hide()
+        else:
+            self.portrait.setGeometry(
+                (viewport.width() - size) // 2, viewport.height() - size, size, size
+            )
+            self.portrait.raise_()
+            self.portrait.show()
+        self.portrait_changed.emit()
+
+    def paintEvent(self, event):
+        if dungeon.is_dungeon():
+            dungeon.paint_list_background(self, event, "utility")
+        super().paintEvent(event)
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        if dungeon.is_dungeon():
+            dungeon.refresh_scrolled_background(self.viewport(), "utility", dx, dy)
+
+
 class ThemeTile(QAbstractButton):
     def __init__(self, key: str):
         super().__init__()
+        self.key = key
         self.theme = THEMES[key]
         self.setText(self.theme.name)
         self.setCheckable(True)
@@ -161,10 +246,11 @@ class ThemeTile(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         active = current_theme()
         tile = self.rect().adjusted(1, 1, -1, -1)
+        selected, focused = self.isChecked(), self.hasFocus()
         painter.setPen(
             QPen(
-                QColor(active.accent if self.isChecked() else active.strong),
-                2 if self.isChecked() else 1,
+                QColor(active.accent if selected or focused else active.strong),
+                2 if selected or focused else 1,
             )
         )
         painter.setBrush(QColor(active.surface))
@@ -172,19 +258,40 @@ class ThemeTile(QAbstractButton):
         mini = tile.adjusted(10, 10, -10, -34)
         colors = self.theme
         painter.fillRect(mini, QColor(colors.background))
-        painter.fillRect(QRect(mini.x(), mini.y(), mini.width(), 10), QColor(colors.menu))
-        painter.fillRect(QRect(mini.right() - 26, mini.y() + 3, 21, 4), QColor(colors.accent))
+        themed = self.key == tianyi.KEY
+        engraved = self.key == dungeon.KEY
+        painter.fillRect(QRect(mini.x(), mini.y(), mini.width(), 10),
+                         QColor("#153855" if themed else colors.menu))
+        painter.fillRect(QRect(mini.right() - 26, mini.y() + 3, 21, 4),
+                         QColor(tianyi.SKY if themed else colors.accent))
         body = mini.adjusted(5, 14, -5, -5)
         x = body.x()
-        for portion in (0.19, 0.19, 0.36, 0.26):
+        for index, portion in enumerate((0.19, 0.19, 0.36, 0.26)):
             width = max(8, int(body.width() * portion) - 3)
             painter.fillRect(QRect(x, body.y(), width, body.height()), QColor(colors.surface))
-            for row in range(3):
-                painter.fillRect(
-                    QRect(x + 3, body.y() + 7 + row * 8, max(2, width - 6), 4),
-                    QColor(colors.stripe),
+            if engraved and index == 2:
+                painter.fillRect(QRect(x, body.y(), width, 5), QColor(dungeon.WAX))
+            if themed and index == 3:
+                size = min(width - 2, body.height() - 3, 47)
+                tianyi.paint_braid_badge(
+                    painter, QRectF(x + (width - size) / 2, body.y() + 2, size, size)
                 )
+            elif engraved and index == 3:
+                size = min(width - 4, body.height() - 6, 26)
+                dungeon.paint_symbol(
+                    painter, QRectF(x + (width - size) / 2, body.bottom() - size - 3, size, size),
+                    "torch", QColor(dungeon.BONE),
+                )
+            else:
+                for row in range(3):
+                    selected_row = (themed or engraved) and index == 2 and row == 1
+                    fill = colors.selection if selected_row else colors.stripe
+                    painter.fillRect(QRect(x + 3, body.y() + 7 + row * 8, max(2, width - 6), 4), QColor(fill))
             x += width + 3
+        if focused:
+            painter.setPen(QPen(QColor(active.accent), 1, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(tile.adjusted(3, 3, -3, -3), 4, 4)
         painter.setPen(QColor(active.text))
         painter.drawText(
             tile.adjusted(11, tile.height() - 29, -24, -4),
@@ -205,7 +312,7 @@ class AppearanceDialog(QDialog):
         super().__init__(parent)
         self.key = selected if selected in THEMES else DEFAULT_THEME
         self.setWindowTitle("外观 · DarkSort")
-        self.resize(850, 257)
+        self.resize(728, 322)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(11)
@@ -220,7 +327,7 @@ class AppearanceDialog(QDialog):
             self.group.addButton(tile)
             tile.setChecked(key == self.key)
             tile.clicked.connect(lambda _checked, key=key: self.choose(key))
-            tiles.addWidget(tile, 0, index)
+            tiles.addWidget(tile, index // 4, index % 4)
         layout.addLayout(tiles)
         buttons = QDialogButtonBox()
         save = buttons.addButton("使用此主题", QDialogButtonBox.ButtonRole.AcceptRole)

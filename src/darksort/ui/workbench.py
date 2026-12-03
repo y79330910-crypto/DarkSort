@@ -1,7 +1,18 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -25,13 +36,15 @@ from PySide6.QtWidgets import (
 )
 
 from darksort.settings import MARK_COLORS, MAX_MOD_NOTE
-from darksort.ui.appearance import ModArtwork, TagChips
+from darksort.ui import dungeon, tianyi
+from darksort.ui.appearance import ModArtwork, RelationList, TagChips
 from darksort.ui.conflict_dialog import ConflictPanel
+from darksort.ui.drag_feedback import motion_enabled
 from darksort.ui.group_panel import GroupShelf
 from darksort.ui.mod_list import ROLE, ColumnHeader, ModList
 from darksort.ui.mod_text_batch import ModTextBatchPanel
 from darksort.ui.search import ListSearchBar
-from darksort.ui.theme import current_theme, icon, paint_icon, problem_color
+from darksort.ui.theme import brand_pixmap, current_theme, icon, paint_icon, problem_color
 from darksort.ui.workspace_dock import WorkspaceDock
 
 
@@ -62,6 +75,151 @@ def frame(name: str, *, vertical=False, margins=(0, 0, 0, 0), spacing=0):
     return widget, layout
 
 
+class WorkbenchCanvas(QWidget):
+    torch_shade = None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.torch_shade is not None:
+            self.torch_shade.setGeometry(self.rect())
+
+    def paintEvent(self, event):
+        if dungeon.is_dungeon():
+            paint = dungeon.paint_canvas
+        elif tianyi.is_tianyi():
+            paint = tianyi.paint_canvas
+        else:
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        paint(painter, self.rect(), event.rect())
+        painter.end()
+
+
+class WorkbenchToolbar(QFrame):
+    ornament_space = None
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.ornament_space is None:
+            return
+        if dungeon.is_dungeon():
+            painter = QPainter(self)
+            dungeon.paint_rail(painter, QRectF(self.rect()))
+            painter.end()
+        elif tianyi.is_tianyi():
+            rect = self.ornament_space.geometry().adjusted(6, 0, -6, 0)
+            painter = QPainter(self)
+            tianyi.paint_staff(painter, rect)
+            painter.end()
+
+
+class PaneHeader(QFrame):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if dungeon.is_dungeon():
+            painter = QPainter(self)
+            dungeon.paint_rail(painter, QRectF(self.rect()), plan=self.property("scoreRole") == "plan")
+            painter.end()
+
+
+class PaneTitle(QLabel):
+    braid_badge = False
+
+    def paintEvent(self, event):
+        if dungeon.is_dungeon():
+            painter = QPainter(self)
+            metrics = self.fontMetrics()
+            text = self.text()
+            inset = 0
+            if self.width() >= metrics.horizontalAdvance(text) + 22:
+                role = self.parentWidget().property("scoreRole")
+                dungeon.paint_symbol(painter, QRectF(0, (self.height() - 16) // 2, 16, 16),
+                                     dungeon.PANE_SYMBOLS[role], QColor(dungeon.BONE))
+                inset = 22
+            area = self.rect().adjusted(inset, 0, 0, 0)
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.drawText(area, self.alignment(),
+                             metrics.elidedText(text, Qt.TextElideMode.ElideRight, area.width()))
+            painter.end()
+            return
+        super().paintEvent(event)
+        if tianyi.is_tianyi():
+            painter = QPainter(self)
+            glyph = self.property("scoreGlyph")
+            ink = QColor(tianyi.SKY if glyph == "sort" else current_theme().accent)
+            paint_icon(painter, QRect(0, (self.height() - 16) // 2, 16, 16), glyph, ink)
+            if self.braid_badge and self.width() >= self.fontMetrics().horizontalAdvance(self.text()) + 58:
+                tianyi.paint_braid_badge(
+                    painter, QRectF(self.width() - 27, (self.height() - 26) / 2, 26, 26),
+                )
+            painter.end()
+
+
+def pane_header(text, role, glyph, *, spacing=0, stretch=0):
+    header = PaneHeader(objectName="paneHeader")
+    band = QHBoxLayout(header)
+    band.setContentsMargins(11, 7, 10, 7)
+    band.setSpacing(spacing)
+    header.setProperty("scoreRole", role)
+    title = PaneTitle(text, objectName="panelTitle")
+    title.setTextFormat(Qt.TextFormat.PlainText)
+    title.setProperty("scoreGlyph", glyph)
+    band.addWidget(title, stretch)
+    return header, band, title
+
+
+class SaveStatus(QLabel):
+    def __init__(self):
+        super().__init__("已保存", objectName="muted")
+        self.setProperty("saveStatus", True)
+        self.dirty = False
+        self.glow = QVariantAnimation(self, duration=145, startValue=1.0, endValue=0.0)
+        self.glow.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.glow.valueChanged.connect(lambda _value: self.update())
+
+    def set_dirty(self, dirty):
+        self.dirty = dirty
+        self.setText("有未保存更改" if dirty else "方案已保存")
+        if dirty:
+            self.glow.stop()
+
+    def confirm(self):
+        if tianyi.is_tianyi() or dungeon.is_dungeon():
+            self.glow.stop()
+            if motion_enabled(self):
+                self.glow.start()
+            self.update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange:
+            self.glow.stop()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        etched_seal = dungeon.is_dungeon()
+        if not (etched_seal or tianyi.is_tianyi()):
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x, y = 10, self.height() / 2
+        strength = self.glow.currentValue() if self.glow.state() == QVariantAnimation.State.Running else 0
+        if etched_seal:
+            dungeon.paint_save_seal(painter, x, y, self.dirty, strength)
+        elif self.dirty:
+            tianyi.paint_jade(painter, x, y, 3, QColor("#F5CE85"))
+        else:
+            if strength:
+                halo = QColor("#94EABF")
+                halo.setAlphaF(.58 * strength)
+                tianyi.paint_jade(painter, x, y, 7, halo)
+            painter.setPen(QPen(QColor("#BDEED5"), 1.4, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(x - 3.5, y), QPointF(x - 1, y + 2.4))
+            painter.drawLine(QPointF(x - 1, y + 2.4), QPointF(x + 3.5, y - 2.4))
+        painter.end()
+
+
 class WorkspaceCombo(QComboBox):
     def __init__(self):
         super().__init__()
@@ -88,7 +246,7 @@ class DetailTitle(QLabel):
 
 def build_workbench(window):
     create_menus(window)
-    central = QWidget()
+    central = WorkbenchCanvas()
     window.setCentralWidget(central)
     layout = QVBoxLayout(central)
     layout.setSpacing(9)
@@ -127,11 +285,13 @@ def build_workbench(window):
     layout.addWidget(window.progress_bar)
     window.mod_text_batch = ModTextBatchPanel(window)
     layout.addWidget(window.mod_text_batch)
+    central.torch_shade = dungeon.TorchShade(central, window.dungeon_torch)
+    central.torch_shade.setGeometry(central.rect())
 
     status = window.statusBar()
     status.setSizeGripEnabled(False)
     window.scan_summary = label("等待扫描", "muted")
-    window.dirty_label = label("已保存", "muted")
+    window.dirty_label = SaveStatus()
     status.addPermanentWidget(window.scan_summary)
     status.addPermanentWidget(window.dirty_label)
 
@@ -141,7 +301,7 @@ def create_menus(window):
     menu.setNativeMenuBar(False)
     window.brand, wordmark = frame("brand", margins=(5, 0, 15, 0), spacing=7)
     window.brand_icon = label("")
-    window.brand_icon.setPixmap(icon("brand", current_theme().accent, 22).pixmap(22, 22))
+    window.brand_icon.setPixmap(brand_pixmap(window.devicePixelRatioF()))
     wordmark.addWidget(window.brand_icon)
     wordmark.addWidget(label("DarkSort", "wordmark"))
     menu.setCornerWidget(window.brand, Qt.Corner.TopLeftCorner)
@@ -194,7 +354,6 @@ def create_menus(window):
     tools.addAction("新建空模组…", window.create_empty_mod)
     tools.addAction("工坊 Mod 转为本地…", window.convert_workshop_mod)
     tools.addAction("游戏文件替换…", window.open_file_replacements)
-    tools.addAction("英雄档案馆…", window.open_hero_archive)
     window.refresh_button = tools.addAction("强制刷新", lambda: window.start_scan(refresh=True))
     tools.addAction("用户规则…", window.edit_rules)
     tools.addSeparator()
@@ -229,13 +388,17 @@ def create_menus(window):
             "Ctrl+A    全选列表\nCtrl / Shift   多选\nShift+F10    打开 Mod 菜单",
         ),
     )
+    menu.addAction("英雄档案馆", window.open_hero_archive)
     window.path_summary = label("DD1 · 等待扫描", "muted")
     window.path_summary.setContentsMargins(7, 0, 6, 0)
     menu.setCornerWidget(window.path_summary, Qt.Corner.TopRightCorner)
 
 
 def create_toolbar(window):
-    toolbar, lane = frame("toolbar", margins=(10, 8, 10, 8), spacing=7)
+    toolbar = WorkbenchToolbar(objectName="toolbar")
+    lane = QHBoxLayout(toolbar)
+    lane.setContentsMargins(10, 8, 10, 8)
+    lane.setSpacing(7)
     window.profile_combo = WorkspaceCombo()
     window.profile_combo.setAccessibleName("当前方案")
     window.profile_combo.setToolTip("切换方案")
@@ -253,7 +416,12 @@ def create_toolbar(window):
     search_all.setAccessibleName("搜全部")
     search_all.setToolTip("在可用、计划和分组中查找 Mod")
     lane.addWidget(search_all)
-    lane.addStretch(1)
+    toolbar.ornament_space = QWidget()
+    slot = QHBoxLayout(toolbar.ornament_space)
+    slot.setContentsMargins(0, 0, 0, 0)
+    window.dungeon_torch = dungeon.TorchMeter(toolbar.ornament_space)
+    slot.addWidget(window.dungeon_torch, 1)
+    lane.addWidget(toolbar.ornament_space, 1)
     lane.addWidget(button("智能排序", lambda: window.sort_profile(), glyph="sort", name="sortNow"))
     options = QToolButton()
     options.setIcon(icon("down"))
@@ -301,9 +469,9 @@ def create_toolbar(window):
 
 def create_library(window):
     panel, layout = frame("panel", vertical=True, margins=(1, 1, 1, 1))
-    header, band = frame("paneHeader", margins=(11, 7, 10, 7), spacing=6)
-    window.library_title = label("可用 Mod", "panelTitle")
-    band.addWidget(window.library_title, 1)
+    header, band, window.library_title = pane_header(
+        "可用 Mod", "library", "tracks", spacing=6, stretch=1
+    )
     window.library_count = label("0", "countBadge")
     band.addWidget(window.library_count)
     layout.addWidget(header)
@@ -330,9 +498,7 @@ def create_library(window):
 
 def create_plan(window):
     panel, layout = frame("panel", vertical=True, margins=(1, 1, 1, 1))
-    header, band = frame("paneHeader", margins=(11, 7, 10, 7), spacing=7)
-    window.selected_title = label("计划顺序", "panelTitle")
-    band.addWidget(window.selected_title)
+    header, band, window.selected_title = pane_header("计划顺序", "plan", "sort", spacing=7)
     window.plan_count = label("0", "countBadge")
     band.addWidget(window.plan_count)
     band.addStretch(1)
@@ -397,16 +563,32 @@ def create_column_search(window, side):
     return bar
 
 
+class DetailBody(QWidget):
+    def refresh_portrait(self):
+        if dungeon.is_dungeon():
+            self.update()
+
+    def paintEvent(self, event):
+        if not dungeon.is_dungeon():
+            return super().paintEvent(event)
+        viewport = self.parentWidget()
+        visible = QRect(self.mapFrom(viewport, QPoint()), viewport.size())
+        painter = QPainter(self)
+        painter.setClipRegion(event.region())
+        painter.fillRect(event.rect(), QColor(dungeon.PANEL))
+        dungeon.paint_watermark(painter, QRectF(visible), "detail")
+        painter.end()
+
+
 def create_details(window):
     panel, layout = frame("panel", vertical=True, margins=(1, 1, 1, 1))
-    header, band = frame("paneHeader", margins=(11, 7, 10, 7))
-    band.addWidget(label("MOD 详情", "panelTitle"))
+    header, band, _title = pane_header("MOD 详情", "detail", "headset")
     band.addStretch()
     window.detail_generation_button = button("AI 生成", lambda: window.edit_mod_text(generate=True))
     window.detail_generation_button.setToolTip("生成显示别名和中文简介")
     band.addWidget(window.detail_generation_button)
     layout.addWidget(header)
-    body = QWidget()
+    body = DetailBody()
     details = QVBoxLayout(body)
     details.setContentsMargins(11, 11, 11, 10)
     details.setSpacing(7)
@@ -429,13 +611,15 @@ def create_details(window):
     details.addWidget(window.detail_original)
     card = QFrame(objectName="factsCard")
     facts = QGridLayout(card)
-    facts.setContentsMargins(9, 8, 9, 8)
-    facts.setHorizontalSpacing(11)
+    facts.setContentsMargins(7, 8, 7, 8)
+    facts.setHorizontalSpacing(8)
     facts.setVerticalSpacing(3)
     facts.setColumnStretch(1, 1)
     window.detail_facts = {}
     for row, name in enumerate(("来源", "分类", "版本", "Workshop ID")):
-        facts.addWidget(label(name, "factLabel"), row, 0)
+        caption = label(name, "factLabel")
+        caption.setWordWrap(True)
+        facts.addWidget(caption, row, 0)
         value = label("—")
         value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         facts.addWidget(value, row, 1)
@@ -483,7 +667,9 @@ def create_details(window):
         control = QToolButton(objectName="groupControl")
         control.setIcon(icon("dot" if color else "close", color or None))
         control.setIconSize(QSize(15, 15))
-        control.setFixedSize(18, 23)
+        control.setFixedHeight(23)
+        control.setMinimumWidth(12)
+        control.setMaximumWidth(18)
         control.setCheckable(bool(color))
         control.setToolTip(title)
         control.setAccessibleName(title)
@@ -523,6 +709,7 @@ def create_details(window):
     scroll.setWidgetResizable(True)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     scroll.setWidget(body)
+    scroll.verticalScrollBar().valueChanged.connect(body.refresh_portrait)
     layout.addWidget(scroll, 1)
     layout.addWidget(footer)
     return panel
@@ -535,8 +722,7 @@ class UtilityPane(QFrame):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(1, 1, 1, 1)
         outer.setSpacing(0)
-        header, band = frame("paneHeader", margins=(11, 7, 10, 7))
-        band.addWidget(label("工作区", "panelTitle"))
+        header, _band, self.title = pane_header("工作区", "utility", "mixer", stretch=1)
         outer.addWidget(header)
         self.tabs = QTabWidget(objectName="utilityTabs")
         self.tabs.setDocumentMode(True)
@@ -565,7 +751,10 @@ class UtilityPane(QFrame):
         self.relation_legend.setWordWrap(True)
         self.relation_legend.hide()
         relation_layout.addWidget(self.relation_legend)
-        self.relations = self.add_list(relation_layout, "relationList", "关联 Mod")
+        self.relations = self.add_list(relation_layout, "relationList", "关联 Mod", kind=RelationList)
+        self.relations.portrait_changed.connect(self.update_braid_badge)
+        self.tabs.currentChanged.connect(self.update_braid_badge)
+        self.update_braid_badge()
         self.relations.itemActivated.connect(lambda item: window.reveal_relation(item.data(ROLE)))
         self.relations.itemClicked.connect(lambda item: window.reveal_relation(item.data(ROLE)))
         relation_layout.addWidget(button("编辑排序规则…", window.edit_rules, glyph="link"))
@@ -596,9 +785,15 @@ class UtilityPane(QFrame):
         self.tabs.addTab(page, name)
         return page, layout
 
+    def update_braid_badge(self):
+        self.title.braid_badge = (
+            self.tabs.currentWidget() is not self.relation_page or self.relations.portrait.isHidden()
+        )
+        self.title.update()
+
     @staticmethod
-    def add_list(layout, name, accessible_name):
-        rows = QListWidget(objectName=name)
+    def add_list(layout, name, accessible_name, *, kind=QListWidget):
+        rows = kind(objectName=name)
         rows.setAccessibleName(accessible_name)
         rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         rows.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)

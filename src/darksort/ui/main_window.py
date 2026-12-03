@@ -121,7 +121,7 @@ from darksort.ui.plan_dialogs import (
 from darksort.ui.profile_dialogs import ProfileImportDialog, ProfileManagerDialog
 from darksort.ui.save_dialog import SaveDialog
 from darksort.ui.search import GlobalSearchDialog
-from darksort.ui.theme import THEMES, apply_theme, icon, problem_color
+from darksort.ui.theme import THEMES, apply_theme, brand_pixmap, icon, problem_color
 from darksort.ui.workbench import build_workbench, button, label
 from darksort.ui.worker import ScanWorker
 from darksort.ui.workshop import open_workshop_page, workshop_id, workshop_page
@@ -268,7 +268,7 @@ class MainWindow(QMainWindow):
 
     def update_dirty(self):
         dirty = self.dirty
-        self.dirty_label.setText("有未保存更改" if dirty else "方案已保存")
+        self.dirty_label.set_dirty(dirty)
         self.save_button.setEnabled(dirty)
         self.setWindowTitle(f"{'* ' if dirty else ''}DarkSort · {self.profile.name}")
 
@@ -1182,7 +1182,7 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         apply_theme(app, key)
         self.setWindowIcon(app.windowIcon())
-        self.brand_icon.setPixmap(app.windowIcon().pixmap(22, 22))
+        self.brand_icon.setPixmap(brand_pixmap(self.devicePixelRatioF()))
         for widget in self.findChildren(QAbstractButton):
             if glyph := widget.property("glyph"):
                 level = widget.property("problemLevel")
@@ -3158,6 +3158,7 @@ class MainWindow(QMainWindow):
         self.refresh_history_panel()
         self.remember_profile()
         self.statusBar().showMessage("方案已保存。", 3500)
+        self.dirty_label.confirm()
         return True
 
     def maybe_save(self):

@@ -1,12 +1,13 @@
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 
-from PySide6.QtCore import QEasingCurve, QPoint, QRect, Qt, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QPoint, QRect, QRectF, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from darksort.ui import dungeon, tianyi
 from darksort.ui.drag_feedback import motion_enabled
-from darksort.ui.theme import current_theme
+from darksort.ui.theme import current_theme, paint_icon
 
 REFLOW_MS = 145
 
@@ -146,14 +147,29 @@ class DragReflow(QWidget):
         painter = QPainter(self)
         theme = current_theme()
         painter.fillRect(event.rect(), QColor(theme.surface))
-        gap = QRect(6, self.gap_top() - self.scroll + 1, self.width() - 12, self.gap - 2)
+        scroll = self.scroll
+        gap = QRect(6, self.gap_top() - scroll + 1, self.width() - 12, self.gap - 2)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(theme.tint(theme.accent, 0.75), 1, Qt.PenStyle.DashLine))
-        painter.setBrush(theme.tint(theme.accent, 0.08))
-        painter.drawRoundedRect(gap, 6, 6)
+        engraved = dungeon.is_dungeon()
+        if engraved:
+            painter.setClipRegion(event.region())
+            dungeon.paint_watermark(painter, QRectF(self.rect()), self.view.portrait_pane,
+                                    content_bottom=self.end + self.gap - scroll)
+        accent = dungeon.VERMILION if engraved else theme.accent
+        painter.setPen(QPen(theme.tint(accent, 0.75), 1, Qt.PenStyle.DashLine))
+        painter.setBrush(theme.tint(accent, 0.08))
+        if engraved or tianyi.is_tianyi():
+            plate = dungeon.paint_plate if engraved else tianyi.paint_plate
+            plate(painter, gap)
+            if gap.width() >= 120 and gap.height() >= 18:
+                text_width = painter.fontMetrics().horizontalAdvance("放在这里")
+                paint_icon(painter, QRect(gap.center().x() - text_width // 2 - 19,
+                                          gap.center().y() - 7, 14, 14),
+                           "dungeonBrand" if engraved else "note", QColor(accent))
+        else:
+            painter.drawRoundedRect(gap, 6, 6)
         painter.setPen(QColor(theme.text))
         painter.drawText(gap, Qt.AlignmentFlag.AlignCenter, "放在这里")
-        scroll = self.scroll
         for row in self.nearby(scroll + event.rect().top(), scroll + event.rect().bottom()):
             index = self.kept[row]
             base = self.rects[index]

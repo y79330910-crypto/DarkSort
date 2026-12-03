@@ -2,11 +2,12 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from string import Template
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from darksort.settings import DEFAULT_THEME
+from darksort.ui import dungeon, tianyi
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,41 @@ THEMES = {
         on_accent="#ffffff",
         selection="#eddfd1",
         dark=False,
+    ),
+    tianyi.KEY: Theme(
+        name="洛天依",
+        background="#DEEEF8",
+        menu="#E1F1FA",
+        surface="#F8FCFF",
+        inset="#E9F4FB",
+        stripe="#EEF6FC",
+        raised="#E0F0FA",
+        border="#BDDBEB",
+        strong="#8CB4CE",
+        text="#173651",
+        muted="#395C76",
+        dim="#526F87",
+        accent="#096292",
+        on_accent="#FFFFFF",
+        selection="#CDEBFC",
+        dark=False,
+    ),
+    dungeon.KEY: Theme(
+        name="暗黑地牢",
+        background="#080909",
+        menu="#0B0C0C",
+        surface=dungeon.PANEL,
+        inset="#090A0A",
+        stripe="#1B1D1C",
+        raised="#272A27",
+        border="#353835",
+        strong="#575C56",
+        text="#EEE8DA",
+        muted="#C4C3B8",
+        dim="#A1A498",
+        accent=dungeon.BONE,
+        on_accent="#171614",
+        selection="#421E1C",
     ),
 }
 
@@ -324,14 +360,18 @@ QTabWidget#utilityTabs QTabBar::tab {
     background: $surface; padding: 4px 6px; border: 0; border-bottom: 2px solid transparent;
 }
 QTabWidget#utilityTabs QTabBar::tab:selected { background: $accent_tint; border-bottom-color: $accent; color: $accent; }
+QCheckBox:disabled { color: $dim; }
+$checkbox_indicators
+QToolTip { background: $raised; color: $text; border: 1px solid $strong; padding: 4px; }
+""")
+
+CHECKBOX_INDICATORS = Template("""
 QCheckBox::indicator {
     width: 11px; height: 11px; background: $inset; border: 1px solid $dim; border-radius: 2px;
 }
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; }
-QCheckBox:disabled { color: $dim; }
 QCheckBox::indicator:disabled { background: $inset; border-color: $border; }
 QCheckBox::indicator:disabled:checked { background: $raised; border-color: $dim; }
-QToolTip { background: $raised; color: $text; border: 1px solid $strong; padding: 4px; }
 """)
 
 
@@ -374,23 +414,29 @@ def apply_theme(app: QApplication, key: str = DEFAULT_THEME) -> None:
     app.setPalette(palette)
     gold = "#e9b573" if theme.dark else "#88511f"
     yellow, red = problem_color("warning", theme), problem_color("error", theme)
-    app.setStyleSheet(
-        STYLE.substitute(
-            asdict(theme),
-            accent_hover=QColor(theme.accent).lighter(112).name(),
-            accent_pressed=QColor(theme.accent).darker(114).name(),
-            accent_tint=theme.tint(theme.accent).name(),
-            accent_pressed_tint=theme.tint(theme.accent, 0.32).name(),
-            gold=gold,
-            gold_tint=theme.tint(gold, 0.15).name(),
-            gold_border=theme.tint(gold, 0.35).name(),
-            gold_pressed_tint=theme.tint(gold, 0.30).name(),
-            problem_yellow=yellow,
-            problem_red=red,
-            warning_tint=theme.tint(yellow, 0.10).name(),
-            error_tint=theme.tint(red, 0.10).name(),
-        )
+    values = dict(
+        asdict(theme),
+        accent_hover=QColor(theme.accent).lighter(112).name(),
+        accent_pressed=QColor(theme.accent).darker(114).name(),
+        accent_tint=theme.tint(theme.accent).name(),
+        accent_pressed_tint=theme.tint(theme.accent, 0.32).name(),
+        gold=gold,
+        gold_tint=theme.tint(gold, 0.15).name(),
+        gold_border=theme.tint(gold, 0.35).name(),
+        gold_pressed_tint=theme.tint(gold, 0.30).name(),
+        problem_yellow=yellow,
+        problem_red=red,
+        warning_tint=theme.tint(yellow, 0.10).name(),
+        error_tint=theme.tint(red, 0.10).name(),
     )
+    native_checks = key in (tianyi.KEY, dungeon.KEY)
+    checkbox_indicators = "" if native_checks else CHECKBOX_INDICATORS.substitute(values)
+    stylesheet = STYLE.substitute(values, checkbox_indicators=checkbox_indicators)
+    if key == tianyi.KEY:
+        stylesheet += tianyi.STYLE.substitute(values, sky=tianyi.SKY)
+    elif key == dungeon.KEY:
+        stylesheet += dungeon.STYLE.substitute(values, wax=dungeon.WAX, vermilion=dungeon.VERMILION)
+    app.setStyleSheet(stylesheet)
     icon_path = Path(__file__).resolve().parents[1] / "assets" / "darksort.ico"
     app.setWindowIcon(QIcon(str(icon_path)))
 
@@ -403,6 +449,15 @@ def icon(name: str, color: str | None = None, size: int = 16) -> QIcon:
     paint_icon(painter, QRect(0, 0, size, size), name, QColor(color or current_theme().muted))
     painter.end()
     return QIcon(image)
+
+
+def brand_pixmap(ratio: float) -> QPixmap:
+    name = "brand"
+    if tianyi.is_tianyi():
+        name = "tianyiBrand"
+    elif dungeon.is_dungeon():
+        name = "dungeonBrand"
+    return icon(name, current_theme().accent, 22).pixmap(QSize(22, 22), ratio)
 
 
 def paint_icon(painter: QPainter, rect: QRect, name: str, color: QColor) -> None:
@@ -447,6 +502,30 @@ def paint_icon(painter: QPainter, rect: QRect, name: str, color: QColor) -> None
             painter.drawLine(2, 4, 14, 4)
             painter.drawLine(2, 8, 11, 8)
             painter.drawLine(2, 12, 8, 12)
+        case "headset":
+            painter.drawArc(3, 2, 10, 11, 0, 180 * 16)
+            painter.drawRoundedRect(2, 7, 3, 5, 1, 1)
+            painter.drawRoundedRect(11, 7, 3, 5, 1, 1)
+            painter.drawLine(8, 14, 11, 14)
+            painter.drawLine(11, 14, 12, 12)
+        case "tracks":
+            for y in (4, 8, 12):
+                painter.drawLine(2, y, 14, y)
+                tianyi.paint_jade(painter, y, y, 1.65, color)
+        case "mixer":
+            for x, y in ((3, 6), (8, 10), (13, 5)):
+                painter.drawLine(x, 2, x, 14)
+                painter.drawLine(x - 1, y, x + 1, y)
+                tianyi.paint_jade(painter, x, y, 1.75, color)
+        case "note":
+            painter.drawLine(9, 11, 9, 3)
+            flag = QPainterPath()
+            flag.moveTo(9, 3)
+            flag.cubicTo(10, 5, 13, 4.5, 13, 7.5)
+            painter.drawPath(flag)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(QRectF(3, 9.6, 6.4, 4.4))
         case "down":
             painter.drawLine(4, 6, 8, 10)
             painter.drawLine(8, 10, 12, 6)
@@ -492,6 +571,13 @@ def paint_icon(painter: QPainter, rect: QRect, name: str, color: QColor) -> None
         case "close":
             painter.drawLine(4, 4, 12, 12)
             painter.drawLine(4, 12, 12, 4)
+        case "tianyiBrand":
+            tianyi.paint_braid(painter, QRectF(0, 1.5, 16, 11), QColor(tianyi.SKY), QColor("#A6E6C2"))
+            painter.setPen(QPen(QColor("#6EA5C6"), 0.7))
+            painter.drawLine(3, 12, 13, 12)
+            painter.drawLine(5, 14, 11, 14)
+        case "dungeonBrand":
+            dungeon.paint_symbol(painter, QRectF(0, 0, 16, 16), "torch", color)
         case "brand":
             path = QPainterPath()
             path.moveTo(9, 1.5)

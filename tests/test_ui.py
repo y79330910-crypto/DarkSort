@@ -38,7 +38,9 @@ from darksort.scanning.discovery import Discovery
 from darksort.scanning.metadata import parse_mod
 from darksort.search import ModLocation
 from darksort.settings import DEFAULT_THEME, Settings
+from darksort.ui import dungeon, tianyi
 from darksort.ui.ai_dialogs import ModTextDialog
+from darksort.ui.appearance import RelationList
 from darksort.ui.feature_guide import FeatureGuideDialog
 from darksort.ui.file_replacements import FileImportDialog, FilePackDialog
 from darksort.ui.group_panel import ModGroupDialog, NewGroupButton
@@ -49,6 +51,7 @@ from darksort.ui.mod_menu import ModMenuDialog
 from darksort.ui.path_dialog import PathDialog
 from darksort.ui.plan_dialogs import HistoryDialog
 from darksort.ui.profile_dialogs import ProfileImportDialog, ProfileManagerDialog
+from darksort.ui.theme import apply_theme
 
 
 def make_window(qtbot, tmp_path, mods):
@@ -685,26 +688,151 @@ def test_sort_preview_creates_snapshot_before_changing_the_working_order(qtbot, 
     assert window.save_profile()
 
 
-def test_theme_preview_reverts_on_cancel_and_persists_on_accept(qtbot, tmp_path, mods, monkeypatch):
+@pytest.mark.parametrize(("preview", "selected"), [
+    ("paper", "ice"), (tianyi.KEY, tianyi.KEY), (dungeon.KEY, dungeon.KEY),
+])
+def test_theme_preview_reverts_on_cancel_and_persists_on_accept(
+    qtbot, tmp_path, mods, monkeypatch, preview, selected,
+):
     window = make_window(qtbot, tmp_path, mods)
+    app = QApplication.instance()
+    original_stylesheet = app.styleSheet()
 
     def cancelling(dialog):
-        dialog.choose("paper")
-        assert QApplication.instance().property("darksortTheme") == "paper"
+        dialog.choose(preview)
+        assert app.property("darksortTheme") == preview
+        assert (tianyi.SKY in app.styleSheet()) == (preview == tianyi.KEY)
+        assert (dungeon.WAX in app.styleSheet()) == (preview == dungeon.KEY)
+        assert window.dungeon_torch.isVisible() == (preview == dungeon.KEY)
         return QDialog.DialogCode.Rejected
 
     monkeypatch.setattr("darksort.ui.main_window.AppearanceDialog.exec", cancelling)
     window.edit_appearance()
-    assert QApplication.instance().property("darksortTheme") == DEFAULT_THEME
+    assert app.property("darksortTheme") == DEFAULT_THEME
+    assert app.styleSheet() == original_stylesheet
+    assert window.dungeon_torch.isHidden()
 
     def accepting(dialog):
-        dialog.choose("ice")
+        dialog.choose(selected)
         return QDialog.DialogCode.Accepted
 
     monkeypatch.setattr("darksort.ui.main_window.AppearanceDialog.exec", accepting)
     window.edit_appearance()
-    assert Settings.load(tmp_path).theme == "ice"
-    assert QApplication.instance().property("darksortTheme") == "ice"
+    assert Settings.load(tmp_path).theme == selected
+    assert app.property("darksortTheme") == selected
+    assert window.dungeon_torch.isVisible() == (selected == dungeon.KEY)
+
+
+def test_tianyi_art_uses_only_space_below_relations(qtbot):
+    app = QApplication.instance()
+    previous_theme = app.property("darksortTheme") or DEFAULT_THEME
+    try:
+        apply_theme(app, tianyi.KEY)
+        view = RelationList(objectName="relationList")
+        qtbot.addWidget(view)
+        view.addItems(["中文补丁", "Long English Mod Name with a dependency"])
+        view.resize(230, 360)
+        view.show()
+        qtbot.waitUntil(view.portrait.isVisible)
+        portrait = view.portrait.geometry()
+        assert portrait.top() > view.visualItemRect(view.item(1)).bottom()
+        assert portrait.bottom() == view.viewport().rect().bottom()
+        assert portrait.width() == portrait.height()
+        assert portrait.width() >= view.viewport().width() * 0.88
+        assert view.portrait.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        view.resize(170, 360)
+        qtbot.waitUntil(lambda: view.portrait.width() < portrait.width())
+        assert view.portrait.isVisible()
+        assert view.portrait.geometry().bottom() == view.viewport().rect().bottom()
+
+        view.resize(230, view.visualItemRect(view.item(1)).bottom() + 62)
+        qtbot.waitUntil(view.portrait.isHidden)
+        assert view.verticalScrollBar().maximum() == 0
+        view.resize(230, 360)
+        qtbot.waitUntil(view.portrait.isVisible)
+
+        view.addItems(["另一项关联"] * 40)
+        qtbot.waitUntil(lambda: view.verticalScrollBar().maximum() > 0)
+        qtbot.waitUntil(view.portrait.isHidden)
+        view.clear()
+        qtbot.waitUntil(view.portrait.isVisible)
+        apply_theme(app, "paper")
+        qtbot.waitUntil(view.portrait.isHidden)
+    finally:
+        apply_theme(app, previous_theme)
+
+
+def test_dungeon_relation_watermark_allows_scrolling_and_clicks(qtbot):
+    app = QApplication.instance()
+    previous_theme = app.property("darksortTheme") or DEFAULT_THEME
+    view = RelationList(objectName="relationList")
+    qtbot.addWidget(view)
+    view.resize(238, 324)
+    view.show()
+    try:
+        apply_theme(app, dungeon.KEY)
+        viewport = view.viewport()
+        assert view.portrait.isHidden()
+        empty = viewport.grab().toImage()
+        assert any(
+            empty.pixelColor(x, y).lightness() > 40
+            for y in range(empty.height() // 2, empty.height(), 8)
+            for x in range(0, empty.width(), 8)
+        )
+
+        view.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        view.addItems([f"关联 {number}" for number in range(40)])
+        bar = view.verticalScrollBar()
+        qtbot.waitUntil(lambda: bar.maximum() > 0)
+        bar.setValue(bar.maximum())
+        last = view.item(view.count() - 1)
+        target = view.visualItemRect(last).center()
+        assert viewport.rect().contains(target)
+        assert viewport.childAt(target) is None
+        qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=target)
+        assert view.currentItem() is last
+
+        view.clear()
+        apply_theme(app, "paper")
+        plain = viewport.grab().toImage()
+        assert plain.pixelColor(0, 0) == plain.pixelColor(plain.width() // 2, plain.height() - 20)
+    finally:
+        apply_theme(app, previous_theme)
+
+
+def test_dungeon_torch_light_steps_are_local_to_the_workbench(qtbot, tmp_path, mods):
+    window = make_window(qtbot, tmp_path, mods)
+    window.set_theme(dungeon.KEY)
+    meter = window.dungeon_torch
+    shade = window.centralWidget().torch_shade
+    entries = list(window.profile.entries)
+    assert meter.isVisible() and shade.isVisible()
+    assert meter.level == shade.level == 25
+
+    for expected in (50, 75, 100, 100):
+        qtbot.mouseClick(meter, Qt.MouseButton.LeftButton)
+        assert meter.level == shade.level == expected and shade.isVisible()
+    for expected in (75, 50, 25, 0, 0):
+        qtbot.mouseClick(meter, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)
+        assert meter.level == shade.level == expected
+    assert "0%" in meter.toolTip()
+    assert shade.isVisible()
+
+    library = window.library_list
+    first = library.item(0)
+    qtbot.mouseClick(library.viewport(), Qt.MouseButton.LeftButton, pos=library.visualItemRect(first).center())
+    assert library.currentItem() is first
+    assert entries == window.profile.entries and not window.dirty
+
+    window.set_theme(tianyi.KEY)
+    assert meter.isHidden() and shade.isHidden()
+    window.set_theme(dungeon.KEY)
+    assert meter.isVisible() and shade.isVisible()
+    meter.setFocus()
+    qtbot.keyClick(meter, Qt.Key.Key_Space)
+    assert meter.level == shade.level == 25
+    window.set_theme(window.settings.theme)
 
 
 def test_list_searches_keep_independent_text_filters_and_plan_order(qtbot, tmp_path, mods):
@@ -2304,7 +2432,11 @@ def test_available_lock_includes_linked_prerequisites_and_requires_every_install
 def test_library_manual_drop_uses_the_animated_slot_for_the_whole_lock(qtbot, tmp_path, mods):
     window = make_window(qtbot, tmp_path, mods)
     view = window.library_list
-    window.library_search.set_order("manual")
+    bar = window.library_search
+    bar.build_menu()
+    sort_menu = menu_action(bar.menu, "浏览排序").menu()
+    assert menu_action(sort_menu, "手动排序").isChecked()
+    assert view.manual_order
     first, second, last = window.library_keys
     window.lock_available([first, second])
     mime = QMimeData()
@@ -2363,6 +2495,7 @@ def test_library_manual_order_preserves_filtered_and_unavailable_positions(qtbot
         replace(mods[-1], name=f"{i:02d} {'Shown' if i % 2 == 0 else 'Hidden'}", path=str(tmp_path / f"mod{i}"))
         for i in range(6)
     ]
+    Settings(library_sort="name").save(tmp_path)
     window = make_window(qtbot, tmp_path, installed)
     bar, view = window.library_search, window.library_list
     order = [mod.key for mod in installed]

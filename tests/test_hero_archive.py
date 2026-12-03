@@ -346,8 +346,16 @@ def test_independent_window_loads_only_selection_and_releases_failed_preview(qtb
     window.on_scan_completed(Discovery(games=[game]), ScanResult())
     window.show()
     widths = window.panes.sizes()
-    menu = next(action.menu() for action in window.menuBar().actions() if action.text() == "工具")
-    next(action for action in menu.actions() if action.text() == "英雄档案馆…").trigger()
+    menu_bar = window.menuBar()
+    actions = menu_bar.actions()
+    help_action = next(action for action in actions if action.text() == "帮助")
+    archive_action = actions[actions.index(help_action) + 1]
+    assert archive_action.text() == "英雄档案馆" and archive_action.menu() is None
+    assert all(not action.text().startswith("永不妥协") for action in help_action.menu().actions())
+    tools = next(action.menu() for action in actions if action.text() == "工具")
+    assert all(not action.text().startswith("英雄档案馆") for action in tools.actions())
+    archive_button = menu_bar.actionGeometry(archive_action).center()
+    qtbot.mouseClick(menu_bar, Qt.MouseButton.LeftButton, pos=archive_button)
     archive = window.hero_archive
     assert archive.isWindow()
     qtbot.waitUntil(lambda: archive.list.count() == 1, timeout=5000)

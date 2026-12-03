@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from darksort.locks import expand_selection, snap_boundary
+from darksort.ui import dungeon, tianyi
 from darksort.ui.appearance import read_artwork
 from darksort.ui.drag_feedback import (
     DragReturn,
@@ -166,9 +167,19 @@ class ModDelegate(QStyledItemDelegate):
         mark = data.get("mark_color")
         inset = RELATION_GUTTER if self.view.side == "profile" else 0
         content = rect.adjusted(inset, 0, 0, 0)
-        painter.fillRect(rect, QColor(theme.surface))
+        engraved = dungeon.is_dungeon()
+        if not engraved:
+            painter.fillRect(rect, QColor(theme.surface))
+        angular = engraved or tianyi.is_tianyi()
+        paint_plate = dungeon.paint_plate if engraved else tianyi.paint_plate
+        stripe = QColor(theme.stripe)
+        if engraved:
+            stripe.setAlphaF(.45)
+        if angular:
+            painter.fillRect(QRect(content.left() + 5, rect.bottom(), content.width() - 10, 1),
+                             stripe)
         if selected or hovering or linked or matched or pointed or temporary or lock or mark or index.row() % 2 == 0:
-            fill = QColor(theme.stripe)
+            fill = stripe
             if lock_selected or pulse:
                 fill = theme.tint(lock_color, 0.23 + pulse * 0.19)
             elif selected:
@@ -188,19 +199,36 @@ class ModDelegate(QStyledItemDelegate):
             elif lock_selected or pulse:
                 painter.setPen(QPen(theme.tint(lock_color, 0.55 + pulse * 0.25), 1))
             elif selected:
-                painter.setPen(QPen(theme.tint(theme.accent, 0.45), 1))
+                edge = QColor(dungeon.VERMILION) if engraved else theme.tint(theme.accent, 0.45)
+                painter.setPen(QPen(edge, 1))
             else:
                 painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill)
-            painter.drawRoundedRect(content.adjusted(4, 1, -4, -1), 6, 6)
+            plate = content.adjusted(4, 1, -4, -1)
+            if angular:
+                if fill == stripe:
+                    painter.fillRect(plate, fill)
+                else:
+                    paint_plate(painter, plate, 5 if engraved else 6)
+            else:
+                painter.drawRoundedRect(plate, 6, 6)
         if lock and self.view.side == "profile":
             self.paint_lock(painter, content, index, lock, QColor(lock_color), pulse)
         elif selected:
-            painter.fillRect(QRect(content.x() + 4, rect.y() + 5, 2, rect.height() - 10), QColor(theme.accent))
+            if engraved:
+                dungeon.paint_notch(painter, content.x() + 7, rect.center().y(), 2.7, QColor(dungeon.VERMILION))
+            elif angular:
+                tianyi.paint_jade(painter, content.x() + 6, rect.center().y(), 2.8, QColor(theme.accent))
+            else:
+                painter.fillRect(QRect(content.x() + 4, rect.y() + 5, 2, rect.height() - 10), QColor(theme.accent))
         if option.state & QStyle.StateFlag.State_HasFocus:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(theme.accent), 1, Qt.PenStyle.DashLine))
-            painter.drawRoundedRect(content.adjusted(3, 1, -3, -1), 6, 6)
+            focus = content.adjusted(3, 1, -3, -1)
+            if angular:
+                paint_plate(painter, focus, 5 if engraved else 6)
+            else:
+                painter.drawRoundedRect(focus, 6, 6)
         group_colors = data.get("group_colors", ())
         top, height = rect.y() + 5, rect.height() - 10
         count = min(len(group_colors), height)
@@ -313,7 +341,13 @@ class ModDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(theme.tint(color.name(), 0.42 if hovering else 0.27), 1))
         painter.setBrush(theme.tint(color.name(), 0.22 if hovering else 0.16))
-        painter.drawRoundedRect(rect.adjusted(4, 2, -4, -1), 5, 5)
+        title_plate = rect.adjusted(4, 2, -4, -1)
+        if dungeon.is_dungeon():
+            dungeon.paint_plate(painter, title_plate, 4)
+        elif tianyi.is_tianyi():
+            tianyi.paint_plate(painter, title_plate)
+        else:
+            painter.drawRoundedRect(title_plate, 5, 5)
         x, y = rect.left() + 14, rect.center().y()
         painter.setPen(QPen(color, 1.2))
         if data["collapsed"]:
@@ -691,6 +725,7 @@ class ModList(QListWidget):
     def __init__(self, side: str, parent=None):
         super().__init__(parent)
         self.side = side
+        self.portrait_pane = "library" if side == "library" else "plan"
         self.profile_id = ""
         self.total_entries = 0
         self.drop_anchor = None
@@ -927,9 +962,16 @@ class ModList(QListWidget):
         super().dragLeaveEvent(event)
 
     def paintEvent(self, event):
+        if dungeon.is_dungeon():
+            dungeon.paint_list_background(self, event, self.portrait_pane)
         super().paintEvent(event)
         if self.side == "profile":
             self.paint_relationships()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        if dungeon.is_dungeon():
+            dungeon.refresh_scrolled_background(self.viewport(), self.portrait_pane, dx, dy)
 
     def set_relationships(self, anchor, edges):
         self.relationship_anchor = anchor
