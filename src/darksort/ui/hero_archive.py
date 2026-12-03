@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from html import escape
-
 from PySide6.QtCore import QSignalBlocker, QSize, Qt
-from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -13,6 +11,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTabWidget,
@@ -20,39 +20,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from darksort.hero_archive import Catalog, Hero, Origin, build_catalog, value
+from darksort.hero_archive import Catalog, Hero, Origin, build_catalog
 from darksort.search import search_text
 from darksort.ui.conflict_dialog import plain_label
-from darksort.ui.spine_preview import SpinePreview, portrait_image
+from darksort.ui.hero_details import SkillPanel, TrinketPanel, tooltip
+from darksort.ui.spine_preview import SpinePreview, combo, portrait_image
 from darksort.ui.worker import LatestRead
 from darksort.ui.workspace_dock import data_table, fill_table
 
 ROLE = Qt.ItemDataRole.UserRole
-SKILL_KIND = {"combat_skill": "战斗", "combat_move_skill": "移动", "camping_skill": "扎营"}
-SKILL_FIELDS = (
-    ("atk", "命中"),
-    ("dmg", "伤害修正"),
-    ("crit", "暴击修正"),
-    ("heal", "治疗"),
-    ("launch", "施放位置"),
-    ("target", "目标位置"),
-    ("move", "移动"),
-    ("cost", "消耗"),
-    ("use_limit", "使用次数"),
-    ("per_battle_limit", "每场次数"),
-    ("valid_modes", "姿态"),
-    ("effect", "效果"),
-)
-
-
-def tooltip(text: str) -> str:
-    return "<qt>" + escape(text).replace("\n", "<br>") + "</qt>"
-
-
-def summarize_skill(fields) -> str:
-    return " · ".join(
-        f"{label} {text}" for key, label in SKILL_FIELDS if (text := value(fields, key))
-    )
 
 
 class HeroArchiveWindow(QDialog):
@@ -68,6 +44,7 @@ class HeroArchiveWindow(QDialog):
         self.resize(1140, 730)
         self.catalog = Catalog()
         self.hero: Hero | None = None
+        self.mod_key = ""
         self.source_key = None
         self.read = LatestRead(self)
         self.read.completed.connect(self.show_catalog)
@@ -96,6 +73,18 @@ class HeroArchiveWindow(QDialog):
         self.list.setAlternatingRowColors(True)
         self.list.currentItemChanged.connect(self.select)
         self.count = plain_label("", "muted")
+        self.mod_filter = QWidget()
+        self.mod_caption = plain_label("", "muted")
+        self.mod_caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        clear_mod = QPushButton("×", clicked=self.clear_mod_filter)
+        clear_mod.setAccessibleName("清除 Mod 筛选")
+        clear_mod.setToolTip("查看全部职业")
+        clear_mod.setFixedWidth(30)
+        mod_row = QHBoxLayout(self.mod_filter)
+        mod_row.setContentsMargins(0, 0, 0, 0)
+        mod_row.addWidget(self.mod_caption, 1)
+        mod_row.addWidget(clear_mod)
+        self.mod_filter.hide()
 
         rail = QFrame(objectName="panel")
         left = QVBoxLayout(rail)
@@ -104,12 +93,13 @@ class HeroArchiveWindow(QDialog):
         filters.addWidget(self.origin, 1)
         filters.addWidget(self.state, 1)
         left.addLayout(filters)
+        left.addWidget(self.mod_filter)
         left.addWidget(self.list, 1)
         left.addWidget(self.count)
         rail.setMinimumWidth(225)
 
         self.preview = SpinePreview()
-        self.preview.look.currentIndexChanged.connect(self.refresh_avatar)
+        self.preview.appearance_changed.connect(self.refresh_avatar)
         self.title = plain_label("", "detailTitle")
         self.subtitle = plain_label("", "muted")
         self.source = plain_label("", "muted")
@@ -123,15 +113,45 @@ class HeroArchiveWindow(QDialog):
             identity.addWidget(label)
         header.addLayout(identity, 1)
 
-        self.stats = data_table(("属性", "基础值"), (0, 84))
-        self.skills = data_table(("技能", "类别", "数据"), (0, 49, 0))
-        self.skills.setIconSize(QSize(20, 20))
-        self.skills.verticalHeader().setDefaultSectionSize(28)
+        self.stats = data_table(("属性", "数值"), (0, 84))
+        equipment = QWidget()
+        growth = QVBoxLayout(equipment)
+        growth.setContentsMargins(5, 5, 5, 5)
+        levels = QHBoxLayout()
+        self.weapon_level = combo("武器等级")
+        self.armour_level = combo("护甲等级")
+        for label, choice in (("武器", self.weapon_level), ("护甲", self.armour_level)):
+            choice.setMinimumContentsLength(4)
+            choice.currentIndexChanged.connect(self.fill_stats)
+            levels.addWidget(QLabel(label))
+            levels.addWidget(choice, 1)
+        growth.addLayout(levels)
+        growth.addWidget(self.stats, 1)
+        self.skills = SkillPanel()
+        self.skills.play_requested.connect(self.play_skill)
+        self.trinkets = TrinketPanel()
         self.mods = data_table(("Mod", "贡献", "方案"), (0, 58, 66))
+        self.resources = data_table(("资源", "文件", "来源"), (48, 0, 0))
+        self.resource_path = plain_label("", "muted")
+        self.resource_path.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.resource_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.resource_records = ()
+        self.resources.currentCellChanged.connect(self.show_resource_path)
+        self.preview.resources_changed.connect(self.show_resources)
+        sources = QWidget()
+        source_layout = QVBoxLayout(sources)
+        source_layout.setContentsMargins(5, 5, 5, 5)
+        source_layout.addWidget(self.resources, 1)
+        source_layout.addWidget(self.resource_path)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.stats, "基础属性")
+        self.tabs.addTab(equipment, "属性")
+        self.tabs.setTabToolTip(0, "基础属性与装备等级")
         self.tabs.addTab(self.skills, "技能")
-        self.tabs.addTab(self.mods, "关联 Mod")
+        self.tabs.addTab(self.trinkets, "饰品")
+        self.tabs.setTabToolTip(2, "职业限定饰品")
+        self.tabs.addTab(self.mods, "关联")
+        self.tabs.addTab(sources, "资源")
+        self.tabs.setTabToolTip(4, "当前外观与动作的本地文件来源")
         self.tabs.setMinimumWidth(294)
 
         details = QWidget()
@@ -207,6 +227,23 @@ class HeroArchiveWindow(QDialog):
         self.status.setText(f"职业档案读取失败 · {error}")
         self.status.setToolTip(tooltip(error))
 
+    def filter_mod(self, key: str, title: str):
+        self.mod_key = key
+        self.mod_caption.setText(f"Mod · {title}")
+        self.mod_caption.setToolTip(tooltip(title))
+        self.mod_filter.show()
+        with QSignalBlocker(self.search), QSignalBlocker(self.origin), QSignalBlocker(self.state):
+            self.search.clear()
+            self.origin.setCurrentIndex(0)
+            self.state.setCurrentIndex(0)
+        self.refill()
+
+    def clear_mod_filter(self):
+        if self.mod_key:
+            self.mod_key = ""
+            self.mod_filter.hide()
+            self.refill()
+
     def refill(self):
         selected = self.hero.id if self.hero else None
         origin = self.origin.currentData()
@@ -216,6 +253,8 @@ class HeroArchiveWindow(QDialog):
         with QSignalBlocker(self.list):
             self.list.clear()
             for hero in self.catalog.heroes:
+                if self.mod_key and not any(mod.key == self.mod_key for mod in hero.mods):
+                    continue
                 if origin is not None and hero.origin != origin:
                     continue
                 if state is not None and (hero.origin != Origin.MOD or hero.active != state):
@@ -230,11 +269,18 @@ class HeroArchiveWindow(QDialog):
                 if hero.id == selected:
                     self.list.setCurrentItem(item)
                     match = item
+            if match is None and self.mod_key and self.list.count() == 1:
+                match = self.list.item(0)
+                self.list.setCurrentItem(match)
         self.count.setText(f"{self.list.count()} / {len(self.catalog.heroes)} 个职业")
         if not self.catalog.heroes:
             self.empty.setText("没有找到职业。可在 DarkSort 的「扫描路径」检查 DD1 安装位置。")
         elif not self.list.count():
-            self.empty.setText("没有符合搜索或筛选条件的职业。")
+            self.empty.setText(
+                "该 Mod 在当前筛选中没有关联职业。"
+                if self.mod_key
+                else "没有符合搜索或筛选条件的职业。"
+            )
         else:
             self.empty.setText("从左侧选择职业查看档案。")
         self.select(match)
@@ -263,8 +309,21 @@ class HeroArchiveWindow(QDialog):
         )
         self.source.setText(f"职业定义 · {hero.source}")
         self.source.setToolTip(tooltip("\n".join(hero.notes)) if hero.notes else "")
-        fill_table(self.stats, hero.stats)
-        self.fill_skills(hero)
+        same_hero = bool(old and old.id == hero.id)
+        for selector, levels in (
+            (self.weapon_level, hero.weapons),
+            (self.armour_level, hero.armours),
+        ):
+            previous = selector.currentData() if same_hero else None
+            with QSignalBlocker(selector):
+                selector.clear()
+                for level in levels:
+                    selector.addItem(f"{level.tier + 1} 级", level.tier)
+                selector.setCurrentIndex(max(0, selector.findData(previous)))
+            selector.setEnabled(len(levels) > 1)
+        self.fill_stats()
+        self.skills.set_skills(hero.skills, keep=same_hero)
+        self.trinkets.set_items(hero.trinkets)
         fill_table(
             self.mods,
             (
@@ -279,36 +338,61 @@ class HeroArchiveWindow(QDialog):
         for row, mod in enumerate(hero.mods):
             item = self.mods.item(row, 0)
             item.setToolTip(tooltip(" · ".join(filter(None, (mod.title, mod.workshop_id)))))
-        self.tabs.setTabText(2, f"关联 Mod ({len(hero.mods)})")
-        self.preview.set_looks(hero.appearances, keep_choice=bool(old and old.id == hero.id))
-        self.refresh_avatar()
+        self.tabs.setTabToolTip(3, f"关联 Mod · {len(hero.mods)} 项")
+        label = {Origin.BASE: "原版", Origin.DLC: "DLC 原始外观", Origin.MOD: "职业包外观"}[
+            hero.origin
+        ]
+        self.preview.set_looks(
+            hero.appearances,
+            keep_choice=same_hero,
+            baseline=hero.original_appearances,
+            baseline_label=label,
+        )
         self.deck.setCurrentIndex(1)
 
-    def fill_skills(self, hero):
-        fill_table(
-            self.skills,
-            (
-                (skill.name, SKILL_KIND[skill.kind], summarize_skill(skill.levels[0]))
-                for skill in hero.skills
-            ),
-        )
-        for row, skill in enumerate(hero.skills):
-            names = [f"{skill.name} · {skill.id}"]
-            if skill.action:
-                names.append(f"动作 {skill.action}")
-            item = self.skills.item(row, 0)
-            item.setToolTip(tooltip("\n".join(names)))
-            if skill.icon:
-                try:
-                    image = portrait_image(skill.icon)
-                    item.setIcon(QIcon(QPixmap.fromImage(image)))
-                except (OSError, ValueError):
-                    pass
-            levels = [
-                f"等级 {value(fields, 'level', '0')}   {summarize_skill(fields)}"
-                for fields in skill.levels
-            ]
-            self.skills.item(row, 2).setToolTip(tooltip("\n".join(levels)))
+    def fill_stats(self):
+        if self.hero:
+            fill_table(
+                self.stats,
+                self.hero.stats_at(
+                    max(0, self.weapon_level.currentIndex()),
+                    max(0, self.armour_level.currentIndex()),
+                ),
+            )
+
+    def play_skill(self, skill):
+        name = self.preview.play_actions(skill.actions)
+        self.skills.show_playback(name, skill.actions)
+
+    def show_resources(self, records):
+        order = {"骨骼": 0, "图集": 1, "纹理": 2, "头像": 3}
+        self.resource_records = tuple(sorted(records, key=lambda record: order[record.kind]))
+        with QSignalBlocker(self.resources):
+            fill_table(
+                self.resources,
+                ((record.kind, record.name, record.source) for record in self.resource_records),
+            )
+            for row, record in enumerate(self.resource_records):
+                if record.asset:
+                    self.resources.item(row, 1).setToolTip(
+                        tooltip(str(record.asset.root / record.asset.relative))
+                    )
+            if self.resource_records:
+                self.resources.setCurrentCell(0, 1)
+        self.show_resource_path(self.resources.currentRow())
+
+    def show_resource_path(self, row, *_):
+        if 0 <= row < len(self.resource_records):
+            record = self.resource_records[row]
+            path = (
+                str(record.asset.root / record.asset.relative)
+                if record.asset
+                else f"未匹配 · {record.name}"
+            )
+        else:
+            path = "动作加载后在此查看本地文件。"
+        self.resource_path.setText(path)
+        self.resource_path.setToolTip(tooltip(path))
 
     def refresh_avatar(self):
         look = self.preview.look.currentData()

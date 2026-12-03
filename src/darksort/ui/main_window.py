@@ -1858,6 +1858,8 @@ class MainWindow(QMainWindow):
 
         identifier = self.workshop_identifier(clicked_mod, clicked_row.entry if clicked_row else None)
         if clicked_mod:
+            if clicked_mod.hero_definitions or clicked_mod.skin_targets:
+                commands["hero_archive"] = MenuCommand(lambda: self.open_hero_archive(mod=clicked_mod))
             commands["edit_text"] = MenuCommand(lambda: self.edit_mod_text(clicked_mod))
             commands["folder"] = MenuCommand(lambda: self.open_mod_folder(mod=clicked_mod))
             if clicked_mod.warnings:
@@ -2993,13 +2995,17 @@ class MainWindow(QMainWindow):
             game_paths.append(Path(self.settings.game_path))
         return game_paths
 
-    def open_hero_archive(self):
+    def open_hero_archive(self, *, mod: Mod | None = None):
         from darksort.ui.hero_archive import HeroArchiveWindow
 
         if self.hero_archive is None:
             self.hero_archive = HeroArchiveWindow(self)
             self.hero_archive.finished.connect(self.hero_archive_closed)
             self.refresh_hero_archive()
+        if mod:
+            self.hero_archive.filter_mod(mod.key, self.display_name(mod.reference, mod.name))
+        else:
+            self.hero_archive.clear_mod_filter()
         self.hero_archive.show()
         self.hero_archive.raise_()
         self.hero_archive.activateWindow()

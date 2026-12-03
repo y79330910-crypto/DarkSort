@@ -17,6 +17,8 @@ OpenGL 路径的中位采样和绘制耗时为 2.0–14.3 毫秒。实际渲染�
 
 在本机当前方案中识别了 15 个原版、3 个 DLC 和 9 个 Mod 职业。26 个职业的默认动作通过读取与首帧验证。苦修者的 Elesis 替换包含无法识别 Spine 版本的待机文件，应用显示该外观的静态头像与错误原因。
 
+技能预览按本地职业的美术定义选择动作。十字军的「惩戒」读取到零时长的攻击姿势，契术师的「曙光枯潮」读取到约 1.30 秒的骨骼动作。技能详情显示源文件中的数值与触发条件，命中和抗性的最终结算由游戏计算。原版与方案对照保留可匹配的动作，资源页逐项显示骨骼、图集、PNG 和头像各自的来源。
+
 ```powershell
 uv run python scripts/verify_hero_preview.py --require-gpu
 uv run pytest tests/test_spine_preview.py tests/test_hero_archive.py

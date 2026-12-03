@@ -101,6 +101,17 @@ class Appearance:
         )
 
     def page(self, action: Action, name: str) -> Path | None:
+        asset = self.page_asset(action, name)
+        return asset.path() if asset else None
+
+    def source(self, asset: LocalAsset) -> str:
+        key = "/".join(asset.relative.split("/")[2:]).casefold()
+        return next(
+            (layer.label for layer in self.layers if layer.files.get(key) == asset),
+            asset.root.name,
+        )
+
+    def page_asset(self, action: Action, name: str) -> LocalAsset | None:
         relative = safe_relative(name)
         if not relative:
             return None
@@ -118,5 +129,5 @@ class Appearance:
                 for subpath in dict.fromkeys((atlas_folder + relative, relative)):
                     asset = layer.files.get(prefix + subpath.casefold())
                     if asset:
-                        return asset.path()
+                        return asset
         return None

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import re
-from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -12,14 +9,28 @@ from pathlib import Path
 
 from darksort.actor_assets import Appearance, ArtLayer, LocalAsset
 from darksort.conflicts import file_inventory, read_manifest
-from darksort.hero_localization import LANGUAGES, read_names, resource_bytes
+from darksort.hero_details import (
+    RESISTANCES,
+    EquipmentLevel,
+    Skill,
+    Trinket,
+    buff_library,
+    camping_skills,
+    combat_skills,
+    describe_buff,
+    effect_by_name,
+    effect_library,
+    effects_for_skill,
+    equipment,
+    equipment_stats,
+    read_records,
+    resolve_effect,
+    trinket_library,
+    value,
+)
+from darksort.hero_localization import LANGUAGES, read_names
 from darksort.models import Mod, ResolvedEntry
 from darksort.search import search_text
-
-MAX_HERO_TEXT = 2 * 1024 * 1024
-FIELDS = re.compile(r'//[^\r\n]*|#[^\r\n]*|"((?:[^"\\]|\\.)*)"|([^\s"]+)')
-type Fields = dict[str, tuple[str, ...]]
-type Record = tuple[str, Fields]
 
 
 class Origin(StrEnum):
@@ -38,16 +49,6 @@ class RelatedMod:
 
 
 @dataclass(frozen=True, slots=True)
-class Skill:
-    id: str
-    kind: str
-    levels: tuple[Fields, ...]
-    name: str = ""
-    action: str = ""
-    icon: LocalAsset | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class Hero:
     id: str
     name: str
@@ -55,11 +56,28 @@ class Hero:
     origin: Origin
     active: bool
     source: str
-    stats: tuple[tuple[str, str], ...]
+    resistance: tuple[tuple[str, str], ...]
     skills: tuple[Skill, ...]
     appearances: tuple[Appearance, ...]
     mods: tuple[RelatedMod, ...]
+    weapons: tuple[EquipmentLevel, ...] = ()
+    armours: tuple[EquipmentLevel, ...] = ()
+    original_appearances: tuple[Appearance, ...] = ()
+    trinkets: tuple[Trinket, ...] = ()
     notes: tuple[str, ...] = ()
+
+    @property
+    def stats(self) -> tuple[tuple[str, str], ...]:
+        return self.stats_at(0, 0)
+
+    def stats_at(self, weapon: int, armour: int) -> tuple[tuple[str, str], ...]:
+        return (
+            equipment_stats(
+                self.weapons[weapon].fields if self.weapons else {},
+                self.armours[armour].fields if self.armours else {},
+            )
+            + self.resistance
+        )
 
     @property
     def status(self) -> str:
@@ -97,6 +115,10 @@ class Content:
     art: dict[str, dict[str, LocalAsset]] = field(default_factory=dict)
     names: list[LocalAsset] = field(default_factory=list)
     camping: list[LocalAsset] = field(default_factory=list)
+    effects: list[LocalAsset] = field(default_factory=list)
+    buffs: list[LocalAsset] = field(default_factory=list)
+    trinkets: list[LocalAsset] = field(default_factory=list)
+    trinket_icons: dict[str, LocalAsset] = field(default_factory=dict)
 
 
 def mod_directories(game: Path):
@@ -127,7 +149,15 @@ def child_dirs(path: Path) -> list[Path]:
 
 
 def relevant_files(root: Path, issues: list[str], cancelled):
-    for folder in ("heroes", "localization", "raid/camping"):
+    for folder in (
+        "heroes",
+        "localization",
+        "raid/camping",
+        "effects",
+        "shared/buffs",
+        "trinkets",
+        "panels/icons_equip/trinket",
+    ):
         directory = root / folder
         if directory.is_dir() and not directory.is_symlink() and not directory.is_junction():
             inventory = file_inventory(directory, cancelled, issues)
@@ -174,6 +204,24 @@ def load_content(content: Content, issues: list[str], cancelled) -> Content:
             and name.endswith(".camping_skills.json")
         ):
             content.camping.append(asset)
+        elif len(parts) == 2 and top == "effects" and name.endswith(".effects.darkest"):
+            content.effects.append(asset)
+        elif (
+            len(parts) == 3
+            and top == "shared"
+            and parts[1].casefold() == "buffs"
+            and name.endswith(".buffs.json")
+        ):
+            content.buffs.append(asset)
+        elif len(parts) == 2 and top == "trinkets" and name.endswith(".entries.trinkets.json"):
+            content.trinkets.append(asset)
+        elif (
+            len(parts) == 4
+            and tuple(part.casefold() for part in parts[:3]) == ("panels", "icons_equip", "trinket")
+            and name.startswith("inv_trinket+")
+            and name.endswith(".png")
+        ):
+            content.trinket_icons.setdefault(name[len("inv_trinket+") : -4], asset)
     return content
 
 
@@ -188,127 +236,14 @@ def definition(content: Content, hero_id: str) -> LocalAsset | None:
     return None
 
 
-def darkest_records(data: bytes) -> list[Record]:
-    text = data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-    records = []
-    current = None
-    field_name = None
-    for match in FIELDS.finditer(text.split("\0", 1)[0]):
-        quoted, token = match.groups()
-        if quoted is None and token is None:
-            continue
-        if token and token.endswith(":") and token[:-1].isidentifier():
-            current = {}
-            records.append((token[:-1].casefold(), current))
-            field_name = None
-        elif current is not None:
-            if token and token.startswith(".") and token[1:].isidentifier():
-                field_name = token[1:].casefold()
-                current[field_name] = []
-            elif field_name is not None:
-                value = re.sub(r'\\(["\\])', r"\1", quoted) if quoted is not None else token
-                current[field_name].append(value)
-    return [
-        (kind, {key: tuple(values) for key, values in fields.items()}) for kind, fields in records
-    ]
-
-
-def read_records(asset: LocalAsset | None, issues: list[str]) -> list[Record]:
-    if asset:
-        try:
-            return darkest_records(resource_bytes(asset, MAX_HERO_TEXT))
-        except (OSError, ValueError) as exc:
-            issues.append(f"{asset.relative} · {exc}")
-    return []
-
-
-def value(fields: Fields, key: str, default="") -> str:
-    return " ".join(fields.get(key, ())) or default
-
-
-def base_stats(records: list[Record]) -> tuple[tuple[str, str], ...]:
-    base = {}
-    for kind, fields in records:
-        if kind in ("weapon", "armour", "armor", "resistances"):
-            equipment = "armour" if kind == "armor" else kind
-            if equipment not in base or value(fields, "name").endswith("_0"):
-                base[equipment] = fields
-    armour, weapon, resistance = (base.get(key, {}) for key in ("armour", "weapon", "resistances"))
-    pairs = [
-        ("生命", value(armour, "hp")),
-        ("伤害", "–".join(weapon.get("dmg", ()))),
-        ("闪避", value(armour, "def")),
-        ("防护", value(armour, "prot")),
-        ("暴击", value(weapon, "crit")),
-        ("速度", value(weapon, "spd")),
-    ]
-    for key, title in (
-        ("stun", "眩晕抗性"),
-        ("poison", "腐蚀抗性"),
-        ("bleed", "流血抗性"),
-        ("disease", "疾病抗性"),
-        ("move", "位移抗性"),
-        ("debuff", "减益抗性"),
-        ("death_blow", "死亡抗性"),
-        ("trap", "陷阱解除"),
-    ):
-        pairs.append((title, value(resistance, key)))
-    return tuple((label, text) for label, text in pairs if text)
-
-
-def combat_skills(
-    info: list[Record], art: list[Record], files: dict[str, LocalAsset]
-) -> list[Skill]:
-    arts = {(kind, value(fields, "id")): fields for kind, fields in art}
-    groups = defaultdict(list)
-    for kind, fields in info:
-        if kind in ("combat_skill", "combat_move_skill") and (key := value(fields, "id")):
-            groups[kind, key].append(fields)
-    skills = []
-    for (kind, key), levels in groups.items():
-        metadata = arts.get((kind, key), {})
-        icon_name = value(metadata, "icon").casefold()
-        icon = next(
-            (
-                asset
-                for path, asset in files.items()
-                if icon_name and path.endswith(f".ability.{icon_name}.png")
-            ),
-            None,
-        )
-        skills.append(Skill(key, kind, tuple(levels), action=value(metadata, "anim"), icon=icon))
-    return skills
-
-
-def camping_skills(
-    content: Content, hero_ids: set[str], issues: list[str]
-) -> dict[str, list[Skill]]:
-    by_hero = defaultdict(lambda: defaultdict(list))
-    for asset in content.camping:
-        try:
-            data = json.loads(resource_bytes(asset, MAX_HERO_TEXT))
-        except (OSError, ValueError, RecursionError) as exc:
-            issues.append(f"{asset.relative} · {exc}")
-            continue
-        rows = data.get("skills", []) if isinstance(data, dict) else []
-        for row in rows if isinstance(rows, list) else []:
-            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-                continue
-            classes = row.get("hero_classes")
-            if not isinstance(classes, list):
-                continue
-            fields = {
-                key: (str(row[key]),)
-                for key in ("level", "cost", "use_limit")
-                if type(row.get(key)) in (int, float)
-            }
-            for hero in classes:
-                if isinstance(hero, str) and hero in hero_ids:
-                    by_hero[hero][row["id"]].append(fields)
-    return {
-        hero: [Skill(key, "camping_skill", tuple(levels)) for key, levels in groups.items()]
-        for hero, groups in by_hero.items()
-    }
+def assets_in_order(providers: list[Content], library: str) -> list[LocalAsset]:
+    by_path = {}
+    for content in providers:
+        for asset in getattr(content, library):
+            # An official expansion lives under its own DLC directory.
+            namespace = content.path if content.origin == Origin.DLC else None
+            by_path.setdefault((namespace, asset.relative.casefold()), asset)
+    return list(by_path.values())
 
 
 def appearances(
@@ -343,7 +278,12 @@ def appearances(
 
 
 def skill_keys(hero: str, skill: Skill) -> tuple[str, ...]:
-    return (f"{skill.kind}_name_{hero}_{skill.id}", f"{skill.kind}_name_{skill.id}")
+    keys = (f"{skill.kind}_name_{hero}_{skill.id}", f"{skill.kind}_name_{skill.id}")
+    return (*keys, f"combat_skill_name_{skill.id}") if skill.kind == "combat_move_skill" else keys
+
+
+def trinket_name_keys(key: str) -> tuple[str, ...]:
+    return (f"str_inventory_title_trinket{key}", f"trinket_name_{key}")
 
 
 def build_catalog(
@@ -379,6 +319,11 @@ def build_catalog(
             or "translation" in mod.resource_kinds
             or (root / "localization").is_dir()
             or (root / "raid/camping").is_dir()
+            or mod.key in active_set
+            and any(
+                (root / folder).is_dir()
+                for folder in ("effects", "shared/buffs", "trinkets", "panels/icons_equip/trinket")
+            )
         ):
             installed[mod.key] = load_content(
                 Content(root, display_name(mod), Origin.MOD, mod), issues, cancelled
@@ -395,12 +340,18 @@ def build_catalog(
     if cancelled():
         return Catalog()
     camps = {
-        content.path: camping_skills(content, hero_ids, issues)
+        content.path: camping_skills(content.camping, hero_ids, issues, cancelled)
         for content in [*primary, *disabled]
         if content.camping
     }
     drafts = []
     needed: set[str] = set()
+    labels = {content.path: content.label for content in [*primary, *disabled]}
+    primary_trinkets = trinket_library(
+        assets_in_order(primary, "trinkets"), labels, issues, cancelled
+    )
+    effect_ids: set[str] = set()
+    buff_ids: set[str] = set()
     for hero_id in sorted(hero_ids, key=str.casefold):
         if cancelled():
             return Catalog()
@@ -429,6 +380,31 @@ def build_catalog(
             for skill in camps.get(content.path, {}).get(hero_id, ()):
                 camp_skills.setdefault(skill.id, skill)
         skills.extend(camp_skills.values())
+        available_trinkets = primary_trinkets
+        if own is not None and own.trinkets:
+            available_trinkets = {
+                **primary_trinkets,
+                **trinket_library(own.trinkets, labels, issues, cancelled),
+            }
+        trinkets = []
+        for item in available_trinkets.values():
+            if hero_id not in item.classes:
+                continue
+            icon = next(
+                (
+                    source.trinket_icons[item.id.casefold()]
+                    for source in layout
+                    if item.id.casefold() in source.trinket_icons
+                ),
+                None,
+            )
+            trinkets.append(replace(item, icon=icon))
+            needed.update(trinket_name_keys(item.id))
+            if item.rarity:
+                needed.add(f"trinket_rarity_{item.rarity}")
+            buff_ids.update(item.buff_ids)
+            for _, triggers in item.triggers:
+                effect_ids.update(triggers)
         links = [
             RelatedMod(
                 content.mod.key,
@@ -444,28 +420,63 @@ def build_catalog(
         needed.update(entries)
         for skill in skills:
             needed.update(skill_keys(hero_id, skill))
+            for level in skill.levels:
+                effect_ids.update(level.fields.get("effect", ()))
+                for effect in level.effects:
+                    buff_ids.update(effect.buffs)
         looks = appearances(
             hero_id, layout, [content for content in disabled if content is not own]
         )
         hero = Hero(
-            hero_id,
-            hero_id,
-            "",
-            native.origin if native else Origin.MOD,
-            own is None,
-            selected.label,
-            base_stats(info),
-            tuple(skills),
-            looks,
-            tuple(links),
-            tuple(notes),
+            id=hero_id,
+            name=hero_id,
+            english="",
+            origin=native.origin if native else Origin.MOD,
+            active=own is None,
+            source=selected.label,
+            resistance=tuple(
+                (RESISTANCES[key], text)
+                for kind, fields in info
+                if kind == "resistances"
+                for key in RESISTANCES
+                if (text := value(fields, key))
+            ),
+            skills=tuple(skills),
+            appearances=looks,
+            mods=tuple(links),
+            weapons=equipment(info, ("weapon",)),
+            armours=equipment(info, ("armour", "armor")),
+            original_appearances=appearances(
+                hero_id, list(reversed(official)) if native else [selected], []
+            ),
+            trinkets=tuple(trinkets),
+            notes=tuple(notes),
         )
         drafts.append((hero, own, entries))
 
     personal_sources = {own.path for _, own, _ in drafts if own}
+    personal = [content for content in disabled if content.path in personal_sources]
+    primary_effects = effect_library(
+        assets_in_order(primary, "effects"), effect_ids, issues, cancelled
+    )
+    extra_effects = {
+        content.path: effect_library(content.effects, effect_ids, issues, cancelled)
+        for content in personal
+        if content.effects
+    }
+    for library in [primary_effects, *extra_effects.values()]:
+        for effect in library.values():
+            buff_ids.update(effect.buffs)
+    primary_buffs = buff_library(assets_in_order(primary, "buffs"), buff_ids, issues, cancelled)
+    extra_buffs = {
+        content.path: buff_library(content.buffs, buff_ids, issues, cancelled)
+        for content in personal
+        if content.buffs
+    }
+    needed.update(f"buff_description_{key}" for key in buff_ids)
     localized = {
         content.path: read_names(content.names, needed, issues, cancelled)
-        for content in [*primary, *(c for c in disabled if c.path in personal_sources)]
+        for content in [*primary, *personal]
         if content.names
     }
 
@@ -480,15 +491,58 @@ def build_catalog(
 
     heroes = []
     for hero, own, keys in drafts:
+        if cancelled():
+            return Catalog()
         providers = [own, *primary] if own else primary
         name = local_name(providers, keys, LANGUAGES)
         english = local_name(providers, keys, ("english",))
+        effects = {**primary_effects, **extra_effects.get(own.path, {})} if own else primary_effects
+        buffs = {**primary_buffs, **extra_buffs.get(own.path, {})} if own else primary_buffs
+
+        def describe_local(key, amount=""):
+            description = local_name(providers, (f"buff_description_{key}",), LANGUAGES)
+            if description and amount:
+                return f"{description} · 配置数值 {amount}"
+            return description
+
         skills = tuple(
             replace(
-                skill, name=local_name(providers, skill_keys(hero.id, skill), LANGUAGES) or skill.id
+                effects_for_skill(skill, effects, buffs, describe_local),
+                name=local_name(providers, skill_keys(hero.id, skill), LANGUAGES) or skill.id,
             )
             for skill in hero.skills
         )
-        heroes.append(replace(hero, name=name or hero.id, english=english, skills=skills))
+        trinkets = tuple(
+            sorted(
+                (
+                    replace(
+                        item,
+                        name=local_name(providers, trinket_name_keys(item.id), LANGUAGES)
+                        or item.id,
+                        rarity=local_name(providers, (f"trinket_rarity_{item.rarity}",), LANGUAGES)
+                        or item.rarity,
+                        modifiers=tuple(
+                            describe_buff(buffs[key])
+                            if key in buffs
+                            else describe_local(key) or key
+                            for key in item.buff_ids
+                        ),
+                        triggered_effects=tuple(
+                            (
+                                when,
+                                resolve_effect(effect_by_name(key, effects), buffs, describe_local),
+                            )
+                            for when, names in item.triggers
+                            for key in names
+                        ),
+                    )
+                    for item in hero.trinkets
+                ),
+                key=lambda item: (search_text(item.name), item.id),
+            )
+        )
+        heroes.append(
+            replace(hero, name=name or hero.id, english=english, skills=skills, trinkets=trinkets)
+        )
     heroes.sort(key=lambda hero: (search_text(hero.name), hero.id))
     return Catalog(tuple(heroes), tuple(dict.fromkeys(issues)))

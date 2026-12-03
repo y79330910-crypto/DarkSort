@@ -21,9 +21,9 @@ from darksort.ui.theme import icon
 
 MENU_SCOPES = {"library": "可用 Mod", "profile": "计划顺序", "group": "分组成员"}
 DEFAULT_ITEMS = {
-    "library": ("add", "group", "edit_text", "folder", "workshop"),
-    "profile": ("remove", "problem", "group", "edit_text", "folder", "workshop", "relink"),
-    "group": ("locate", "match_member", "add", "remove", "edit_text", "folder", "workshop"),
+    "library": ("add", "hero_archive", "group", "edit_text", "folder", "workshop"),
+    "profile": ("remove", "hero_archive", "problem", "group", "edit_text", "folder", "workshop", "relink"),
+    "group": ("locate", "hero_archive", "match_member", "add", "remove", "edit_text", "folder", "workshop"),
 }
 
 
@@ -42,6 +42,7 @@ MOD_INFO = "模组信息"
 WORKSHOP = "创意工坊"
 FILES = "文件与扫描"
 MENU_ITEMS = {
+    "hero_archive": MenuItemInfo("在英雄档案馆查看", ""),
     "add": MenuItemInfo("加入计划", PLAN, ("library", "group")),
     "add_lock": MenuItemInfo("加入计划并联锁", PLAN, ("library", "group")),
     "add_heading": MenuItemInfo("加入计划并设标题…", PLAN, ("library", "group")),
@@ -114,6 +115,9 @@ def popup_mod_menu(parent, point, scope, commands, settings, configure, *, mode=
         sections = {}
         for key, info in MENU_ITEMS.items():
             if key not in commands:
+                continue
+            if not info.section:
+                commands[key].add_to(menu, key)
                 continue
             if info.section not in sections:
                 sections[info.section] = menu.addMenu(info.section)

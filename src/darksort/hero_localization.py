@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from functools import lru_cache
 from os import fstat
 from pathlib import PurePosixPath
 from struct import iter_unpack, unpack_from
@@ -31,6 +32,11 @@ def resource_bytes(asset: LocalAsset, limit: int) -> bytes:
     return data
 
 
+@lru_cache(maxsize=8192)
+def localization_hash(key: str) -> int:
+    return name_hash(key.encode("utf-8"))
+
+
 def compiled_strings(data: bytes, requested: set[str], legacy: bool) -> dict[str, str]:
     start = 4104 if legacy else 4108
     if len(data) < start:
@@ -48,7 +54,7 @@ def compiled_strings(data: bytes, requested: set[str], legacy: bool) -> dict[str
     ):
         raise ValueError("本地化索引位置无效")
 
-    hashes = {key: name_hash(key.encode("utf-8")) for key in requested}
+    hashes = {key: localization_hash(key) for key in requested}
     counts = Counter(hashes.values())
     wanted = {value: key for key, value in hashes.items() if counts[value] == 1}
     result = {}

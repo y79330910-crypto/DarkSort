@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import ceil, floor
 from time import perf_counter
 
-from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from darksort.actor_assets import Action, Appearance, LocalAsset
-from darksort.spine.atlas import read_png
+from darksort.spine.atlas import read_atlas, read_png
 from darksort.spine.gl import GpuRenderer, GraphicsError
 from darksort.spine.model import Mesh, PreviewError
 from darksort.spine.render import Preview, pose_bounds
@@ -40,31 +40,65 @@ class LoadedAction:
     preview: Preview | None
     portrait: QImage
     reason: str
+    resources: tuple[PreviewResource, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewResource:
+    kind: str
+    name: str
+    source: str
+    asset: LocalAsset | None
 
 
 def load_action(appearance: Appearance, action: Action | None, cancelled) -> LoadedAction:
+    resources = []
+
+    def record(kind, asset, name):
+        source = appearance.source(asset) if asset else "未匹配"
+        resources.append(
+            PreviewResource(
+                kind, asset.relative.rsplit("/", 1)[-1] if asset else name, source, asset
+            )
+        )
+
+    def texture(name):
+        asset = appearance.page_asset(action, name)
+        record("纹理", asset, name)
+        return asset.path() if asset else None
+
     reason = ""
+    portrait_asset = appearance.portrait()
+    record("头像", portrait_asset, "静态头像")
     try:
-        portrait = portrait_image(appearance.portrait())
+        portrait = portrait_image(portrait_asset)
     except (OSError, ValueError) as exc:
         portrait, reason = QImage(), f"静态图读取失败（{exc}）"
     if cancelled():
         return LoadedAction(None, QImage(), "")
+    if action:
+        record("骨骼", action.skel, f"{action.stem}.skel")
+        record("图集", action.atlas, f"{action.stem}.atlas")
+    atlas = None
     try:
         if action is None:
             raise PreviewError("当前外观没有骨骼动画文件")
+        atlas = action.atlas.path() if action.atlas else None
         if not action.skel or not action.atlas:
             missing = ".skel" if not action.skel else ".atlas"
             raise PreviewError(f"{action.name} · 缺少配对的 {missing}")
-        preview = Preview.load(
-            action.skel.path(),
-            action.atlas.path(),
-            lambda name: appearance.page(action, name),
-            cancelled,
-        )
-        return LoadedAction(preview, portrait, reason)
+        preview = Preview.load(action.skel.path(), atlas, texture, cancelled)
+        return LoadedAction(preview, portrait, reason, tuple(resources))
     except (OSError, ValueError) as exc:
-        return LoadedAction(None, portrait, " · ".join(filter(None, (str(exc), reason))))
+        if atlas and not cancelled() and not any(resource.kind == "纹理" for resource in resources):
+            try:
+                for page in read_atlas(atlas):
+                    record("纹理", appearance.page_asset(action, page.name), page.name)
+            except PreviewError:
+                pass
+        return LoadedAction(
+            None, portrait, " · ".join(filter(None, (str(exc), reason))), tuple(resources)
+        )
 
 
 def combo(label: str) -> QComboBox:
@@ -265,10 +299,16 @@ class PreviewCanvas(QWidget):
 
 
 class SpinePreview(QWidget):
+    appearance_changed = Signal()
+    resources_changed = Signal(object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("heroSpinePreview")
         self.looks = ()
+        self.baseline = ()
+        self.baseline_label = ""
+        self.scheme_look = None
         self.loaded = None
         self.duration = self.seconds = 0.0
         self.enabled_preview = True
@@ -282,10 +322,11 @@ class SpinePreview(QWidget):
 
         self.canvas = PreviewCanvas()
         self.look = combo("外观")
+        self.compare = QPushButton(checkable=True, toggled=self.toggle_comparison)
         self.action = combo("动作")
         self.clip = combo("动画片段")
         self.skin = combo("骨骼皮肤")
-        self.look.currentIndexChanged.connect(lambda _: self.choose_appearance())
+        self.look.currentIndexChanged.connect(lambda _: self.choose_appearance(self.action_stem()))
         self.action.currentIndexChanged.connect(self.request)
         self.clip.currentIndexChanged.connect(self.choose_clip)
         self.skin.currentIndexChanged.connect(self.choose_clip)
@@ -322,7 +363,10 @@ class SpinePreview(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.form = QFormLayout()
-        self.form.addRow("外观", self.look)
+        appearance_row = QHBoxLayout()
+        appearance_row.addWidget(self.look, 1)
+        appearance_row.addWidget(self.compare)
+        self.form.addRow("外观", appearance_row)
         self.form.addRow("动作", self.action)
         self.form.addRow("片段", self.clip)
         self.form.addRow("骨骼皮肤", self.skin)
@@ -348,19 +392,53 @@ class SpinePreview(QWidget):
         layout.addWidget(self.status)
         self.update_controls()
 
-    def set_looks(self, looks: tuple[Appearance, ...], keep_choice=False):
-        selected = self.look.currentData()
-        action = self.action.currentData()
+    def set_looks(
+        self,
+        looks: tuple[Appearance, ...],
+        keep_choice=False,
+        *,
+        baseline: tuple[Appearance, ...] = (),
+        baseline_label="原版",
+    ):
+        prior = self.look.currentData() if keep_choice else None
+        action = self.action_stem() if keep_choice else ""
         self.looks = looks
+        self.baseline = baseline
+        self.baseline_label = baseline_label
+        if not keep_choice or not baseline:
+            self.scheme_look = None
+            with QSignalBlocker(self.compare):
+                self.compare.setChecked(False)
+        self.fill_looks(prior, action)
+
+    def action_stem(self) -> str:
+        action = self.action.currentData()
+        return action.stem if action else ""
+
+    def fill_looks(self, prior: Appearance | None, action: str):
+        looks = self.baseline if self.compare.isChecked() else self.looks
         with QSignalBlocker(self.look):
             self.look.clear()
             for look in looks:
                 self.look.addItem(look.label, look)
-            if keep_choice and selected:
-                index = next((i for i, look in enumerate(looks) if look.label == selected.label), 0)
+            if prior:
+                palette = next(
+                    (i for i, look in enumerate(looks) if look.palette == prior.palette), 0
+                )
+                index = next(
+                    (i for i, look in enumerate(looks) if look.label == prior.label), palette
+                )
                 self.look.setCurrentIndex(index)
         self.look.setToolTip(self.look.currentText())
-        self.choose_appearance(action.stem if keep_choice and action else "")
+        self.choose_appearance(action)
+
+    def toggle_comparison(self, checked: bool):
+        prior = self.look.currentData()
+        if checked:
+            self.scheme_look = prior
+        elif prior and self.scheme_look and prior.palette == self.scheme_look.palette:
+            prior = self.scheme_look
+        self.fill_looks(prior, self.action_stem())
 
     def choose_appearance(self, previous=""):
         look = self.look.currentData()
@@ -374,6 +452,32 @@ class SpinePreview(QWidget):
                 self.action.setCurrentIndex(index if actions else -1)
         self.action.setToolTip(self.action.currentText())
         self.request()
+        self.appearance_changed.emit()
+
+    def play_actions(self, names: tuple[str, ...]) -> str:
+        for name in names:
+            target = name.casefold()
+            for index in range(self.action.count()):
+                action = self.action.itemData(index)
+                if target not in (action.name.casefold(), action.stem):
+                    continue
+                self.auto_play = True
+                if index != self.action.currentIndex():
+                    self.action.setCurrentIndex(index)
+                elif self.canvas.scene:
+                    self.set_time(0)
+                    self.start()
+                return action.name
+            for index in range(self.clip.count()):
+                if self.clip.itemText(index).casefold() == target:
+                    self.auto_play = True
+                    if index != self.clip.currentIndex():
+                        self.clip.setCurrentIndex(index)
+                    else:
+                        self.set_time(0)
+                        self.start()
+                    return self.clip.itemText(index)
+        return ""
 
     def clear(self, *, close=False):
         self.read.cancel()
@@ -387,6 +491,7 @@ class SpinePreview(QWidget):
         self.update_controls()
         self.status.clear()
         self.status.setToolTip("")
+        self.resources_changed.emit(())
 
     def request(self):
         look = self.look.currentData()
@@ -401,6 +506,7 @@ class SpinePreview(QWidget):
 
     def show_loaded(self, result: LoadedAction):
         self.loaded = result
+        self.resources_changed.emit(result.resources)
         if result.preview is None:
             self.failed(result.reason)
             return
@@ -443,7 +549,10 @@ class SpinePreview(QWidget):
         self.canvas.bounds = bounds
         self.canvas.pose = pose
         self.canvas.reset_view()
-        self.status.setText("Qt 软件绘制" if self.canvas.software else "")
+        if not self.duration:
+            self.status.setText("单帧姿势 · 该动作的时长为 0")
+        else:
+            self.status.setText("Qt 软件绘制" if self.canvas.software else "")
         self.update_controls()
         if self.auto_play and self.duration:
             self.start()
@@ -466,6 +575,11 @@ class SpinePreview(QWidget):
             control.setEnabled(self.canvas.scene is not None)
         for choice in (self.look, self.action):
             choice.setEnabled(self.enabled_preview and choice.count() > 0)
+        self.compare.setVisible(bool(self.baseline))
+        self.compare.setEnabled(self.enabled_preview and bool(self.baseline))
+        self.compare.setText(
+            "返回所选外观" if self.compare.isChecked() else f"查看{self.baseline_label}"
+        )
         self.form.setRowVisible(self.clip, self.clip.count() > 1)
         self.form.setRowVisible(self.skin, self.skin.count() > 1)
         self.close_preview.setText("关闭预览" if self.enabled_preview else "打开预览")
