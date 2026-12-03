@@ -15,9 +15,10 @@ REFLOW_MS = 145
 class DragReflow(QWidget):
     """Project a temporary order onto the viewport while leaving the item model intact."""
 
-    def __init__(self, view):
+    def __init__(self, view, *, portrait_pane: str | None = None):
         super().__init__(view.viewport())
         self.view = view
+        self.portrait_pane = portrait_pane
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.rows = []
@@ -151,9 +152,9 @@ class DragReflow(QWidget):
         gap = QRect(6, self.gap_top() - scroll + 1, self.width() - 12, self.gap - 2)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         engraved = dungeon.is_dungeon()
-        if engraved:
+        if engraved and self.portrait_pane is not None:
             painter.setClipRegion(event.region())
-            dungeon.paint_watermark(painter, QRectF(self.rect()), self.view.portrait_pane,
+            dungeon.paint_watermark(painter, QRectF(self.rect()), self.portrait_pane,
                                     content_bottom=self.end + self.gap - scroll)
         accent = dungeon.VERMILION if engraved else theme.accent
         painter.setPen(QPen(theme.tint(accent, 0.75), 1, Qt.PenStyle.DashLine))

@@ -415,6 +415,9 @@ class SpinePreview(QWidget):
         action = self.action.currentData()
         return action.stem if action else ""
 
+    def default_clip_index(self, action: Action) -> int:
+        return max(0, self.clip.findText(action.name))
+
     def fill_looks(self, prior: Appearance | None, action: str):
         looks = self.baseline if self.compare.isChecked() else self.looks
         with QSignalBlocker(self.look):
@@ -464,9 +467,13 @@ class SpinePreview(QWidget):
                 self.auto_play = True
                 if index != self.action.currentIndex():
                     self.action.setCurrentIndex(index)
-                elif self.canvas.scene:
-                    self.set_time(0)
-                    self.start()
+                elif self.clip.count():
+                    clip_index = self.default_clip_index(action)
+                    if clip_index != self.clip.currentIndex():
+                        self.clip.setCurrentIndex(clip_index)
+                    elif self.canvas.scene:
+                        self.set_time(0)
+                        self.start()
                 return action.name
             for index in range(self.clip.count()):
                 if self.clip.itemText(index).casefold() == target:
@@ -517,8 +524,8 @@ class SpinePreview(QWidget):
             if not skeleton.animations:
                 self.clip.addItem("绑定姿势")
             action = self.action.currentData()
-            if action and (index := self.clip.findText(action.name)) >= 0:
-                self.clip.setCurrentIndex(index)
+            if action:
+                self.clip.setCurrentIndex(self.default_clip_index(action))
             for skin in skeleton.skins:
                 self.skin.addItem(skin)
         self.choose_clip()

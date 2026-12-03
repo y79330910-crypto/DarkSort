@@ -2,10 +2,11 @@ from pathlib import Path
 from struct import pack
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QTransform
 
-from darksort.spine.atlas import PM_IMAGE, load_textures, parse_atlas
+from darksort.actor_assets import Action
+from darksort.spine.atlas import PM_IMAGE, Texture, load_textures, parse_atlas
 from darksort.spine.binary import Reader
 from darksort.spine.model import (
     WHITE,
@@ -25,8 +26,36 @@ from darksort.spine.model import (
 )
 from darksort.spine.pose import angle_delta, locals_at, sample
 from darksort.spine.render import Preview
+from darksort.ui.spine_preview import LoadedAction, SpinePreview
 
 ROOT = Bone("root", -1, 0, 0, 1, 1, 0, 0, False, False, True, True)
+
+
+@pytest.mark.parametrize(("names", "expected"), [
+    (("combat_alt", "combat"), "combat"),
+    (("combat_a", "combat_b"), "combat_a"),
+])
+def test_skill_replay_restores_the_action_default_clip(qtbot, names, expected):
+    image = QImage(4, 4, PM_IMAGE)
+    image.fill(QColor("red"))
+    page, = parse_atlas("page.png\nsize: 4,4\nbody\nxy: 0,0\nsize: 4,4")
+    texture = Texture(image, page.regions[0], QRectF(0, 0, 4, 4))
+    slot = Slot("body", 0, WHITE, "body", False)
+    region = Region("body", 0, 0, 1, 1, 0, 4, 4, WHITE)
+    clips = tuple(Animation(name, 1) for name in names)
+    skeleton = Skeleton((ROOT,), (slot,), (), {"default": {(0, "body"): region}}, clips)
+    view = SpinePreview()
+    qtbot.addWidget(view)
+    view.canvas.use_software()
+    view.action.addItem("combat", Action("combat", "tester.sprite.combat", None, None))
+    view.show_loaded(LoadedAction(Preview(skeleton, {"body": texture}), QImage(), ""))
+    assert view.clip.currentText() == expected
+    view.clip.setCurrentIndex(1 - view.clip.currentIndex())
+    view.set_time(0.5)
+
+    assert view.play_actions(("combat",)) == "combat"
+    assert view.clip.currentText() == expected
+    assert view.seconds == 0 and view.timer.isActive()
 
 
 def test_weighted_and_unweighted_deform_use_bezier_time_and_setup_geometry():

@@ -767,7 +767,7 @@ class ModList(QListWidget):
         self.setItemDelegate(ModDelegate(self))
         self.drop_cue = DropCue(self.viewport())
         self.drag_return = DragReturn(self.viewport())
-        self.reflow = DragReflow(self)
+        self.reflow = DragReflow(self, portrait_pane=self.portrait_pane)
         self.drop_landing = DropLanding(self.viewport())
         self.verticalScrollBar().valueChanged.connect(self.drop_landing.stop)
         self.model().modelAboutToBeReset.connect(self.drop_landing.stop)

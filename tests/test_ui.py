@@ -41,6 +41,7 @@ from darksort.settings import DEFAULT_THEME, Settings
 from darksort.ui import dungeon, tianyi
 from darksort.ui.ai_dialogs import ModTextDialog
 from darksort.ui.appearance import RelationList
+from darksort.ui.drag_feedback import motion_enabled
 from darksort.ui.feature_guide import FeatureGuideDialog
 from darksort.ui.file_replacements import FileImportDialog, FilePackDialog
 from darksort.ui.group_panel import ModGroupDialog, NewGroupButton
@@ -462,8 +463,10 @@ def test_plan_drag_moves_only_the_preview_rows_and_marks_the_committed_row(qtbot
     assert plan.drop_landing.isHidden()
 
 
-def test_group_member_drag_opens_a_full_slot_and_commits_at_that_slot(qtbot, tmp_path, mods):
+@pytest.mark.parametrize("theme", [DEFAULT_THEME, dungeon.KEY, tianyi.KEY])
+def test_group_member_drag_opens_a_full_slot_and_commits_at_that_slot(qtbot, tmp_path, mods, theme):
     window = make_window(qtbot, tmp_path, mods)
+    window.set_theme(theme)
     members = tuple(ProfileEntry.from_mod(mod) for mod in mods)
     group = ModGroup("分组", "#75b9ea", members)
     window.save_mod_group(group)
@@ -485,6 +488,7 @@ def test_group_member_drag_opens_a_full_slot_and_commits_at_that_slot(qtbot, tmp
     assert enter.isAccepted() and not preview.isHidden()
     assert preview.gap == tree.visualItemRect(first).height()
     assert preview.destination == (last, True)
+    assert not preview.grab().isNull()
     point.setY(preview.gap_top() - preview.scroll + preview.gap // 2)
     drop = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
                       Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
@@ -492,11 +496,13 @@ def test_group_member_drag_opens_a_full_slot_and_commits_at_that_slot(qtbot, tmp
     tree.dropEvent(drop)
     assert drop.isAccepted() and preview.isHidden()
     qtbot.waitUntil(lambda: window.profile.mod_groups[0].members == (*members[1:], members[0]))
-    assert not tree.drop_landing.isHidden()
+    assert tree.drop_landing.isVisible() == motion_enabled(tree.drop_landing)
 
 
-def test_group_handle_drag_keeps_expanded_members_with_their_header(qtbot, tmp_path, mods):
+@pytest.mark.parametrize("theme", [DEFAULT_THEME, dungeon.KEY])
+def test_group_handle_drag_keeps_expanded_members_with_their_header(qtbot, tmp_path, mods, theme):
     window = make_window(qtbot, tmp_path, mods)
+    window.set_theme(theme)
     first = ModGroup("界面", "#75b9ea", (ProfileEntry.from_mod(mods[0]),))
     second = ModGroup("其他", "#ac8be0", tuple(ProfileEntry.from_mod(mod) for mod in mods[1:]))
     window.save_mod_group(first)
@@ -519,6 +525,7 @@ def test_group_handle_drag_keeps_expanded_members_with_their_header(qtbot, tmp_p
     assert preview.gap == (tree.visualItemRect(source_root).height()
                            + tree.visualItemRect(source_root.child(0)).height())
     assert preview.slot == len(preview.kept)
+    assert not preview.grab().isNull()
     point.setY(preview.gap_top() - preview.scroll + preview.gap // 2)
     drop = QDropEvent(QPointF(point), Qt.DropAction.MoveAction, mime,
                       Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
