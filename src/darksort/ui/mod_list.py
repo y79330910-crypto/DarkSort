@@ -774,6 +774,18 @@ class ModList(QListWidget):
         self.drag_scroll = DragScroll(self, self.update_drop_position)
         self.model().modelAboutToBeReset.connect(self.clear_drop_line)
 
+    def resizeEvent(self, event):
+        # Switching between summary and details can move the selected row just
+        # outside the viewport. Do not scroll back to a selection left offscreen.
+        item = self.currentItem()
+        keep = False
+        if item and item.isSelected() and event.oldSize().height() > event.size().height() > 0:
+            rect = self.visualItemRect(item)
+            keep = rect.isValid() and 0 <= rect.center().y() < event.oldSize().height()
+        super().resizeEvent(event)
+        if keep:
+            self.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
+
     def drag_row_image(self, item):
         return row_image(self, item, self.indexFromItem(item))
 

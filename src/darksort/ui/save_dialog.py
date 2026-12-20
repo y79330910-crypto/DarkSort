@@ -44,7 +44,7 @@ class SaveDialog(QDialog):
     def __init__(
         self, data_dir, steam_paths, game_roots, installed, resolved, parent=None, *,
         profile=None, initial_path=None, new_campaign=None, rule_marks=None,
-        backup_store=None, change_backup_directory=None,
+        backup_store=None, change_backup_directory=None, advice=(),
     ):
         super().__init__(parent)
         self.setWindowTitle("DD1 存档管理")
@@ -56,6 +56,7 @@ class SaveDialog(QDialog):
         self.bindings = SaveBindings(data_dir)
         self.profile = profile
         self.rule_marks = rule_marks or {}
+        self.advice = advice
         self.steam_paths = list(steam_paths)
         self.manual_slots: dict[str, str] = {}
         self.game_roots = list(game_roots)
@@ -310,6 +311,8 @@ class SaveDialog(QDialog):
             QMessageBox.information(self, "顺序一致", "档位中的启用列表已与当前方案一致。")
             return
         lines = [str(self.state.path), "", f"{len(self.state.mods)} 个 Mod → {len(desired)} 个 Mod", ""]
+        if self.advice:
+            lines.extend(["配套提醒 · 可返回工作区「冲突」核对", *self.advice, ""])
         for index, (row, old) in enumerate(zip(self.resolved, difference.previous_positions, strict=True), 1):
             change = "加入" if old is None else f"{old + 1:02d} → {index:02d}" if old + 1 != index else "原位"
             if old is not None and (repair := difference.slot_matches[old].repair):

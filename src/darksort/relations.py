@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from darksort.classification import Category, Classification
+from darksort.companions import PAIRS
 from darksort.models import Mod, Profile, ProfileEntry, ResolvedEntry
 from darksort.search import ModLocation
 
@@ -90,6 +91,21 @@ def related_mods(
 
     automatic = []
     if mod:
+        for pair in PAIRS:
+            if mod.workshop_id not in (pair.source, pair.target):
+                continue
+            first = mod.workshop_id == pair.source
+            target_id = pair.target if first else pair.source
+            candidates = [item for item in installed if item.workshop_id == target_id]
+            if not first and not candidates:
+                continue
+            active = [item for item in candidates if item.key in by_install]
+            choices = [d for item in active or candidates for d in installed_destinations(item)]
+            automatic.append(describe_relation(
+                pair.name if first else candidates[0].name,
+                "作者说明 · 本项需要它且排在上方" if first else "作者说明 · 此项需要本 Mod",
+                pair.evidence, "requires", choices,
+            ))
         for identifier, kind, candidates in skin_partners(mod, installed, by_install, classifications):
             choices = [destination for candidate in candidates for destination in installed_destinations(candidate)]
             automatic.append(describe_relation(

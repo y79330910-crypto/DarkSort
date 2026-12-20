@@ -18,6 +18,7 @@ class PlanProblem:
     targets: tuple[tuple[str, str], ...]
     details: str = ""
     order_pair: tuple[str, str] | None = None
+    companion: tuple[str, str] | None = None
 
     @cached_property
     def key(self) -> str:

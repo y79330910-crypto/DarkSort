@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 
 from darksort.classification import PRIORITY, Category, Classification
+from darksort.companions import active_pairs
 from darksort.diagnostics import PlanProblem
 from darksort.locks import entry_units, lock_starts, place_units
 from darksort.models import Mod, Profile, ProfileEntry, ResolvedEntry
@@ -154,6 +155,19 @@ def preview_order(
         for index, row in enumerate(resolved)
         if row.mod is not None and classifications is not None and row.mod.key in classifications
     }
+    if classifications is not None:
+        for pair, sources, targets in active_pairs(resolved):
+            if len(sources) != 1 or len(targets) != 1:
+                continue
+            first, second = sources[0], targets[0]
+            a, b = owner[first], owner[second]
+            if a == b or reachable(successors, b, a):
+                if a != b or first > second:
+                    notices.append(f"「{pair.name}」的作者顺序建议未采用，保留用户规则或联锁。")
+                continue
+            connect(a, b, first, second, pair.evidence)
+            manual[first].append(f"作者建议在 {pair.name} 上方")
+            manual[second].append(f"作者建议在 {resolved[first].entry.name} 下方")
     anchors, skin_reasons = pair_skins(resolved, categories, owner, successors, indegree, notices)
     movable = {
         index for index in indegree if classifications is None or indegree[index]

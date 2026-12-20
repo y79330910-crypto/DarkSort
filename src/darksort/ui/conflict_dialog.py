@@ -27,16 +27,19 @@ class ConflictWorker(QThread):
     progress = Signal(int, int, str)
     completed = Signal(object)
 
-    def __init__(self, entries, parent, *, tools, operation=None):
+    def __init__(self, entries, parent, *, tools, operation=None, digest_cache=None):
         super().__init__(parent)
         self.entries = list(entries)
         self.tools = tools
         self.operation_parent = operation
+        self.digest_cache = digest_cache
 
     def run(self):
         result = self.tools.invoke(
             "conflicts.check", {},
-            context=ConflictContext(self.entries, self.progress.emit, self.isInterruptionRequested),
+            context=ConflictContext(
+                self.entries, self.progress.emit, self.isInterruptionRequested, self.digest_cache,
+            ),
             permissions={FILES_READ}, source="worker", parent=self.operation_parent,
         )
         report = result.value
@@ -58,6 +61,7 @@ class ConflictPanel(QFrame):
     change_ignored = Signal(object, bool)
     ask_ai = Signal(object)
     add_order_rule = Signal(str, str)
+    resolve_companion = Signal(object)
 
     def __init__(self, recheck, parent=None):
         super().__init__(parent)
@@ -89,7 +93,7 @@ class ConflictPanel(QFrame):
         self.ignored_button = QPushButton("已忽略")
         self.ignored_button.setObjectName("quiet")
         self.ignored_button.clicked.connect(lambda: self.inspect(ignored=True))
-        more = QPushButton("⋯")
+        more = QPushButton("…")
         more.setObjectName("quiet")
         more.setFixedWidth(38)
         more.setAccessibleName("更多冲突操作")
@@ -146,7 +150,9 @@ class ConflictPanel(QFrame):
         self.advice = plain_label("", "muted")
         self.rule = QPushButton("添加排序规则…", objectName="quiet")
         self.rule.clicked.connect(self.create_order_rule)
-        self.files = QPushButton("▸ 文件与判定依据")
+        self.companion = QPushButton(objectName="primary")
+        self.companion.clicked.connect(lambda: self.resolve_companion.emit(self.current_problem))
+        self.files = QPushButton("展开判定依据")
         self.files.setObjectName("quiet")
         self.files.setCheckable(True)
         self.technical = QPlainTextEdit()
@@ -157,6 +163,7 @@ class ConflictPanel(QFrame):
         detail.addWidget(self.message)
         detail.addWidget(self.targets)
         detail.addWidget(self.advice)
+        detail.addWidget(self.companion, 0, Qt.AlignmentFlag.AlignLeft)
         detail.addWidget(self.rule, 0, Qt.AlignmentFlag.AlignLeft)
         detail.addWidget(self.files, 0, Qt.AlignmentFlag.AlignLeft)
         detail.addWidget(self.technical)
@@ -268,6 +275,12 @@ class ConflictPanel(QFrame):
         self.advice.setText(problem.advice if problem else "")
         self.advice.setVisible(bool(problem))
         self.rule.setVisible(bool(problem and problem.order_pair))
+        action = problem.companion if problem and not self.show_ignored else None
+        self.companion.setVisible(bool(action))
+        if action:
+            self.companion.setText({
+                "add": "预览补入前置…", "move": "预览调整顺序…", "workshop": "查看前置工坊",
+            }[action[0]])
         self.files.setChecked(False)
         self.files.setVisible(bool(problem and problem.details))
         self.technical.setPlainText(problem.details if problem else "")
@@ -279,7 +292,7 @@ class ConflictPanel(QFrame):
         )))
 
     def toggle_details(self, showing):
-        self.files.setText("▾ 文件与判定依据" if showing else "▸ 文件与判定依据")
+        self.files.setText("收起判定依据" if showing else "展开判定依据")
         self.technical.setVisible(showing)
 
     def fill_ignore_menu(self):

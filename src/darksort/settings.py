@@ -49,6 +49,7 @@ class Settings:
     previous_backup_directories: list[str] = field(default_factory=list)
     library_sort: str = DEFAULT_LIBRARY_SORT
     library_order: list[str] = field(default_factory=list)
+    winter_lights: bool | None = None
 
     @classmethod
     def load(cls, data_dir: Path) -> Settings:
@@ -65,6 +66,8 @@ class Settings:
                 raise ValueError(f"设置字段 {key} 无效。")
         if "auto_detect" in data and not isinstance(data["auto_detect"], bool):
             raise ValueError("自动检测设置无效。")
+        if not isinstance(data.get("winter_lights"), bool):
+            data.pop("winter_lights", None)
         for key in ("mod_categories", "mod_colors", "mod_aliases", "mod_translations",
                     "mod_workshop_links", "mod_notes"):
             values = data.get(key, {})

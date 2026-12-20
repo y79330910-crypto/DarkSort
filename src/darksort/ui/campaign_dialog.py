@@ -28,7 +28,7 @@ from darksort.ui.plan_dialogs import text_view
 class CampaignDialog(QDialog):
     def __init__(
         self, data_dir, targets, profile_name, resolved, installed, parent=None, *,
-        rules=(), launch_preferences=None, steam_roots=(), direct=False,
+        rules=(), launch_preferences=None, steam_roots=(), direct=False, advice=(),
     ):
         super().__init__(parent)
         self.data_dir = data_dir
@@ -36,6 +36,7 @@ class CampaignDialog(QDialog):
         self.installed = list(installed)
         self.rules = tuple(rules)
         self.direct = direct
+        self.advice = advice
         self.process = None
         self.launch_preference = None
         self.preferences = {key: value.copy() for key, value in (launch_preferences or {}).items()}
@@ -80,7 +81,7 @@ class CampaignDialog(QDialog):
         layout.addWidget(guide)
         order = text_view()
         order.setAccessibleName("首次进入战役的 Mod 顺序")
-        lines = []
+        lines = ["配套提醒 · 可返回工作区「冲突」核对", *self.advice, ""] if self.advice else []
         for index, row in enumerate(self.resolved, 1):
             name = row.mod.name if row.mod else f"{row.entry.name} · 待定位"
             lines.append(f"{index:02d}  {name}")

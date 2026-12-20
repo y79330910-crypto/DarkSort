@@ -35,6 +35,7 @@ from darksort.ai_client import AIError, AIProvider, AISettingsStore
 from darksort.ai_tasks import preview_ai_order, sort_payload
 from darksort.assistant_tools import assistant_specs
 from darksort.classification import Category, Classification, classify_mod
+from darksort.companions import author_problems
 from darksort.conflicts import ConflictReport, reorder_conflicts
 from darksort.dependencies import check_removal, enable_requirements, required_edges, required_mods
 from darksort.diagnostics import file_problems, installation_problems
@@ -223,11 +224,13 @@ class MainWindow(QMainWindow):
         self.problem_filter = ""
         self.problem_levels = {}
         self.plan_problems = ()
+        self.author_advice = ()
         self.file_problems = ()
         self.file_warning_ids = set()
         self.file_report = None
         self.file_worker: ConflictWorker | None = None
         self._file_scope = None
+        self._file_digests = {}
         self._file_version = 0
         self._file_operation_parent = None
         self._sort_basis = None
@@ -259,6 +262,11 @@ class MainWindow(QMainWindow):
         self.add_shortcut("保存方案", QKeySequence.StandardKey.Save, self.save_profile)
         self.add_shortcut("扫描", "F5", self.start_scan)
         self.add_shortcut("搜全部", QKeySequence.StandardKey.Find, self.search_all)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "dock"):
+            self.dock.adapt(event.size().height())
 
     def add_shortcut(self, name, key, callback):
         action = QAction(name, self)
@@ -1177,6 +1185,23 @@ class MainWindow(QMainWindow):
             self.dock.show()
             self.workspace_split.setSizes([max(400, self.workspace_split.height() - 190), 190])
         self.dock.setCurrentIndex(index)
+
+    def set_winter_lights(self, enabled):
+        from darksort.ui.dungeon import winter_enabled
+
+        updated = replace(self.settings, winter_lights=enabled)
+        try:
+            updated.save(self.data_dir)
+        except OSError as exc:
+            self.winter_action.setChecked(winter_enabled(self.settings.winter_lights))
+            self.error("装饰设置保存失败", str(exc))
+            return
+        self.settings = updated
+        self.winter_calendar.setVisible(enabled is not None)
+        self.winter_action.setChecked(winter_enabled(enabled))
+        self.dungeon_torch.set_winter(self.winter_action.isChecked())
+        if not self.dungeon_torch.isVisible():
+            self.statusBar().showMessage("雪夜驿站仅在「暗黑地牢」主题中显示。", 4500)
 
     def set_theme(self, key: str):
         app = QApplication.instance()
@@ -2819,7 +2844,13 @@ class MainWindow(QMainWindow):
             problems = files
             if self.discovery is not None:
                 extra = self.plan_preview.problems if self.plan_preview else ()
-                problems = (*installation_problems(self.resolved, self.ordered_report), *extra, *files)
+                self.author_advice = tuple(author_problems(
+                    self.profile, self.resolved, self.mods, self.file_tool_keys,
+                ))
+                problems = (
+                    *installation_problems(self.resolved, self.ordered_report),
+                    *extra, *self.author_advice, *files,
+                )
             self.plan_problems = tuple(sorted(problems, key=lambda problem: problem.level))
             self.file_problems = files
         self.update_problem_controls()
@@ -2845,11 +2876,14 @@ class MainWindow(QMainWindow):
         for level, control in self.problem_buttons.items():
             text = "需处理" if level == "error" else "警告"
             control.setText(f"{text} {totals[level]}")
+            control.setToolTip(f"筛选 {totals[level]} 个{('有警告的' if level == 'warning' else '需处理的')} Mod，按项去重")
             control.setChecked(self.problem_filter == level)
             control.setEnabled(bool(totals[level]) or self.problem_filter == level)
         self.clear_problem_button.setVisible(bool(self.problem_filter))
         self.priority_label.setVisible(not self.problem_filter)
         total = len(self.problem_levels)
+        groups = Counter(p.level for p in self.plan_problems if p.key not in ignored)
+        marked = groups["error"] + groups["warning"]
         if not self.resolved:
             status = "把 Mod 加到计划里，就可以检查。"
         elif self.discovery is None:
@@ -2859,7 +2893,7 @@ class MainWindow(QMainWindow):
         elif self.file_report and self.file_report.failed:
             status = "有些文件没查完。可以重新检查，或打开文件明细。"
         elif total:
-            status = f"{totals['error']} 个需处理 · {totals['warning']} 个有警告"
+            status = f"涉及 {total} 个 Mod · {groups['error']} 组需处理 · {groups['warning']} 组警告"
         elif ignored:
             status = "当前没有显示黄标或红标。可在「已忽略」里恢复。"
         elif self.file_report and self.file_report.issues:
@@ -2867,12 +2901,22 @@ class MainWindow(QMainWindow):
         else:
             status = "当前检查没发现需要标记的问题。"
         entries = {row.entry.id: (index, row.entry.name) for index, row in enumerate(self.resolved, 1)}
-        self.conflict_button.setText(f"冲突排查 ({total})" if total else "冲突排查")
+        self.conflict_button.setText(f"冲突排查 ({marked} 组)" if marked else "冲突排查")
         self.utility.conflict_panel.set_state(
             self.plan_problems, entries, self.ordered_report, status, ignored, checking=checking,
         )
         tab = self.utility.tabs.indexOf(self.utility.conflict_panel)
-        self.utility.tabs.setTabText(tab, f"冲突 {total}" if total else "冲突")
+        self.utility.tabs.setTabText(tab, f"冲突 {marked}" if marked else "冲突")
+        self.utility.tabs.setTabToolTip(tab, f"{marked} 组提醒，涉及 {total} 个 Mod；另有 {groups['review']} 组待核实")
+
+    def resolve_companion(self, problem):
+        from darksort.ui.companion_preview import resolve_companion
+
+        resolve_companion(self, problem)
+
+    def plan_advice(self):
+        ignored = set(self.settings.ignored_problems.get(self.profile.id, ()))
+        return tuple(item.message for item in self.author_advice if item.key not in ignored)
 
     def change_ignored_problems(self, keys, ignoring):
         ignored = self.settings.ignored_problems.copy()
@@ -2911,6 +2955,7 @@ class MainWindow(QMainWindow):
             return
         self.file_worker = worker = ConflictWorker(
             self.resolved, self, tools=self.tools, operation=self._file_operation_parent,
+            digest_cache=self._file_digests,
         )
         worker.version = self._file_version
         worker.completed.connect(self.on_conflicts_completed)
@@ -2944,6 +2989,7 @@ class MainWindow(QMainWindow):
                 self._file_timer.start()
 
     def recheck_conflicts(self):
+        self._file_digests = {}
         self.queue_conflict_check()
         self.render_lists()
 
@@ -3065,6 +3111,7 @@ class MainWindow(QMainWindow):
             self.data_dir, targets, self.profile.name, self.resolved, self.mods, parent or self,
             rules=self.profile.rules, launch_preferences=self.settings.campaign_launch_options,
             steam_roots=self.settings.steam_paths, direct=direct,
+            advice=self.plan_advice() if not direct else (),
         )
         started = dialog.process if dialog.exec() == QDialog.DialogCode.Accepted else None
         preference = dialog.launch_preference
@@ -3102,6 +3149,7 @@ class MainWindow(QMainWindow):
                 profile=self.profile, initial_path=initial_path, new_campaign=self.open_new_campaign,
                 rule_marks=self.rule_marks(), backup_store=self.save_backup_store(),
                 change_backup_directory=self.change_save_backup_directory,
+                advice=self.plan_advice(),
             )
             result = dialog.exec()
             state, switch_to, imported_state = dialog.state, dialog.switch_to, dialog.import_state
@@ -3656,6 +3704,7 @@ class MainWindow(QMainWindow):
         if self.settings.library_order or self.settings.library_sort == "manual":
             self.save_library_settings(library_order=self.complete_library_order())
         self._file_scope = None
+        self._file_digests = {}
         self.dock.set_issues(result)
         self.refresh_classifications()
         self.refresh_tag_options()
@@ -3675,6 +3724,10 @@ class MainWindow(QMainWindow):
         self.scan_summary.setText(
             f"已扫描 {len(result.mods)} 个 Mod  ·  缓存命中 {result.cache_hits}  ·  元数据提示 {warnings}"
         )
+        updates = len(result.workshop_updates)
+        self.workshop_notice.setText(f"工坊更新 {updates}")
+        self.workshop_notice.setVisible(bool(updates))
+        self.workshop_action.setText(f"工坊更新 ({updates})…" if updates else "工坊更新…")
         issue_count = len(result.issues) + warnings
         self.issues_button.setText(f"扫描提示 ({issue_count})")
         self.issues_button.setEnabled(bool(issue_count))
@@ -3701,6 +3754,13 @@ class MainWindow(QMainWindow):
         elif self._rescan_after_worker:
             self._rescan_after_worker = False
             QTimer.singleShot(0, self.start_scan)
+
+    def show_workshop_updates(self):
+        from darksort.ui.workshop_status import WorkshopStatusDialog
+
+        dialog = WorkshopStatusDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def show_issues(self):
         self.show_dock(self.dock.issues[0])

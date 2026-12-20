@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 from darksort.sorting import OrderPreview
@@ -95,7 +96,41 @@ class WorkspaceDock(QTabWidget):
         self.hide_button.setToolTip("收起诊断面板")
         self.hide_button.setAccessibleName("收起诊断面板")
         self.hide_button.clicked.connect(window.toggle_dock)
-        self.setCornerWidget(self.hide_button, Qt.Corner.TopRightCorner)
+        self.compact = False
+        self.manual_size = False
+        self.split = window.workspace_split
+        self.full_height = 162
+        corner = QWidget()
+        actions = QHBoxLayout(corner)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.detail_button = QPushButton("收起明细", objectName="quiet")
+        self.detail_button.setFixedHeight(23)
+        self.detail_button.clicked.connect(self.toggle_details)
+        actions.addWidget(self.detail_button)
+        actions.addWidget(self.hide_button)
+        self.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+
+    def adapt(self, height):
+        if not self.manual_size:
+            self.set_compact(height < 780)
+
+    def toggle_details(self):
+        self.manual_size = True
+        self.set_compact(not self.compact)
+
+    def set_compact(self, compact):
+        if self.compact == compact:
+            return
+        if compact and self.height() >= 121:
+            self.full_height = self.height()
+        self.compact = compact
+        for _, _, table in (self.sort, self.issues):
+            table.setVisible(not compact)
+        self.detail_button.setText("展开明细" if compact else "收起明细")
+        self.setMinimumHeight(64 if compact else 121)
+        self.setMaximumHeight(64 if compact else 16777215)
+        height = 64 if compact else min(self.full_height, max(121, self.split.height() // 3))
+        self.split.setSizes([max(1, self.split.height() - height - self.split.handleWidth()), height])
 
     def add_page(self, title, info, action, callback, headers, widths):
         page = QFrame()

@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 from random import Random
 from string import Template
@@ -409,12 +410,63 @@ def _paint_torch_bar(painter, inner, outer, y, level):
         painter.drawLine(QPointF(end, y - 2.8), QPointF(end - gap, y + 3))
 
 
+def winter_enabled(preference, today=None):
+    if preference is not None:
+        return preference
+    today = today or date.today()
+    return today.month == 12 and today.day >= 18 or today.month == 1 and today.day <= 5
+
+
+def _paint_winter_branch(painter, inner, outer, y, level):
+    """Two sprigs above the gauge. Keep the four light segments readable below them."""
+    span = abs(outer - inner)
+    if span < 30:
+        return
+    painter.save()
+    painter.translate(inner, y)
+    painter.scale(1 if outer > inner else -1, 1)
+    count = max(3, int(span / 9))
+    for index in range(count):
+        x = 2 + (span - 10) * index / count
+        lift = (index / count - .5) ** 2 * 12
+        branch = QPointF(x, -6 - lift)
+        tip = QPointF(x + 9, -6.6 - lift)
+        painter.setPen(QPen(QColor("#6B5B43"), 1.3))
+        painter.drawLine(branch, tip)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for delta, ink in ((-4.5, "#507765"), (2.5, "#315544"), (-1.2, "#77927E")):
+            painter.setBrush(QColor(ink))
+            painter.drawPolygon(QPolygonF([
+                branch, QPointF(x + 9, -6 - lift + delta), QPointF(x + 4, -6.3 - lift),
+            ]))
+        if index % 3 != 1:
+            painter.setPen(QPen(QColor("#D4E1DE"), 1.1))
+            painter.drawLine(QPointF(x + 3, -8.2 - lift), QPointF(x + 7, -9.7 - lift))
+    bulbs = min(5, max(1, int(span / 23)))
+    for index in range(bulbs):
+        t = (index + .5) / bulbs
+        center = QPointF(span * t, -5.6 - (t - .5) ** 2 * 12)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if level == LIGHT_MAX:
+            glow = QRadialGradient(center, 8)
+            glow.setColorAt(0, QColor(255, 194, 91, 195))
+            glow.setColorAt(1, QColor(255, 166, 66, 0))
+            painter.setBrush(QBrush(glow))
+            painter.drawEllipse(center, 8, 8)
+        painter.setBrush(QColor("#FFE0A3" if level == LIGHT_MAX else "#99513E"))
+        painter.drawEllipse(center, 1.8, 1.8)
+        painter.setBrush(QColor("#FFF0CA" if level == LIGHT_MAX else "#E49F78"))
+        painter.drawEllipse(center - QPointF(.5, .6), .7, .7)
+    painter.restore()
+
+
 class TorchMeter(QAbstractButton):
     light_changed = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.level = LIGHT_INITIAL
+        self.winter = False
         self.setObjectName("dungeonTorch")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -439,8 +491,15 @@ class TorchMeter(QAbstractButton):
 
     def _describe_light(self):
         text = f"火炬光度 {self.level}%\n单击升亮 · Shift + 单击降暗"
+        if self.winter:
+            text += "\n雪夜驿站 · 满光时点亮松枝灯串"
         self.setToolTip(text)
         self.setAccessibleDescription(text)
+
+    def set_winter(self, enabled):
+        self.winter = enabled
+        self._describe_light()
+        self.update()
 
     def _step_light(self):
         shift = QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier
@@ -465,6 +524,9 @@ class TorchMeter(QAbstractButton):
             y = center.y() + 2
             _paint_torch_bar(painter, icon.left() + 3, bounds.left() + 1, y, self.level)
             _paint_torch_bar(painter, icon.right() - 3, bounds.right() - 1, y, self.level)
+            if self.winter:
+                _paint_winter_branch(painter, icon.left(), bounds.left(), y, self.level)
+                _paint_winter_branch(painter, icon.right(), bounds.right(), y, self.level)
         _paint_torch_medallion(painter, icon, self.level, self.underMouse() or self.isDown())
         if self.hasFocus():
             painter.setPen(QPen(QColor(BONE), 1, Qt.PenStyle.DashLine))
