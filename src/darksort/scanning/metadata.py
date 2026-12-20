@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 
 from darksort.models import MAX_LOCAL_TITLE_BYTES, Mod, Source
+from darksort.scanning.content import RESOURCE_ROOTS
 
 MAX_PROJECT_SIZE = 4 * 1024 * 1024
 PREVIEWS = ("preview_icon.png", "preview.png", "preview.jpg", "thumbnail.png", "icon.png")
@@ -24,14 +26,39 @@ def game_project_title(project) -> str:
     return (title.text or "") if title is not None else ""
 
 
+def _standalone_tool(folder: Path) -> bool:
+    """Distinguish an installer folder from a pre-project.xml content mod by names alone."""
+    installer = library = False
+    try:
+        with os.scandir(folder) as entries:
+            for item in entries:
+                name = item.name.casefold()
+                if name in RESOURCE_ROOTS or name == "modfiles.txt":
+                    return False
+                if item.is_file(follow_symlinks=False):
+                    installer |= name in {"install.ps1", "install.cmd", "install.bat"}
+                    library |= name.endswith(".dll")
+    except OSError:
+        return False
+    return installer and library
+
+
 def parse_mod(folder: Path, source: Source) -> Mod:
     warnings: list[str] = []
     fields: dict[str, str] = {}
     tags: list[str] = []
     title = ""
     project = folder / "project.xml"
+    standalone_tool = False
     if not project.is_file():
-        warnings.append("缺少 project.xml，已按旧版 Mod 识别，请核对名称和类别。")
+        standalone_tool = source == Source.LOCAL and _standalone_tool(folder)
+        if standalone_tool:
+            warnings.append(
+                "缺少 project.xml，目录含独立安装脚本与 DLL，疑似外部工具。"
+                "请查看作者说明，不要直接当作普通 Mod 加入计划。扫描不会运行脚本。"
+            )
+        else:
+            warnings.append("缺少 project.xml，已按旧版 Mod 识别，请核对名称和类别。")
     else:
         try:
             tree = read_project_xml(project)
@@ -98,4 +125,5 @@ def parse_mod(folder: Path, source: Source) -> Mod:
         warnings=tuple(dict.fromkeys(warnings)),
         target_build=fields.get("targetbuild", ""),
         project_title=title,
+        standalone_tool=standalone_tool,
     )

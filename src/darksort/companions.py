@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
-from darksort.diagnostics import PlanProblem
 from darksort.models import Profile, ResolvedEntry
 from darksort.rule_targets import distinct_targets, dynamic_target, target_positions
 
@@ -38,7 +37,34 @@ PAIRS = (
         "2519188875", "2508871194", "谢肉祭游荡 Boss · Carnival Bosses",
         "作者要求先安装谢肉祭本体，再把降低出现率补丁排在本体上方。",
     ),
+    Companion(
+        "3632659144", "3604209591", "「ZIMIK」SHU Class Mod",
+        "作者要求黍 TE 强化补丁在工坊原版上方。已集成强化包的副本不应再叠加补丁。",
+    ),
+    Companion(
+        "3787794002", "2416133187", "「贴吧怪癖」The Tieba Quirks",
+        "红沟更新补丁的优先级应高于贴吧怪癖本体。",
+    ),
+    *(Companion(
+        "2430609285", item, title,
+        "汉化只包含翻译，工坊列出四个所需章节。汉化应在各章本体上方。",
+    ) for item, title in (
+        ("901109970", "Army of Bones · 遗迹篇"),
+        ("901942805", "House Full of Piggies · 兽窟篇"),
+        ("1087665130", "Unleashing of the Kraken · 海湾篇"),
+        ("2415700604", "Web of Malice · 荒野篇"),
+    )),
 )
+
+
+def companion_order_hint(winner, other):
+    """An intended override is still a real override; explain it without hiding the card."""
+    for pair in PAIRS:
+        if (winner.workshop_id, other.workshop_id) == (pair.source, pair.target):
+            return "当前顺序符合作者说明，无需为了消除黄标而对调。" + pair.evidence
+        if (winner.workshop_id, other.workshop_id) == (pair.target, pair.source):
+            return "当前顺序与作者说明相反，请核对配套顺序提醒。" + pair.evidence
+    return ""
 
 
 def active_pairs(resolved):
@@ -52,6 +78,8 @@ def active_pairs(resolved):
 
 
 def author_problems(profile, resolved, installed, excluded=()):
+    from darksort.diagnostics import PlanProblem
+
     for pair, sources, targets in active_pairs(resolved):
         if len(sources) > 1 or len(targets) > 1:
             yield PlanProblem(

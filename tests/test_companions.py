@@ -4,6 +4,8 @@ from datetime import date
 import pytest
 
 from darksort.companions import PAIRS, author_problems
+from darksort.conflicts import Conflict, ConflictReport, FileStatus, Provider
+from darksort.diagnostics import file_problems
 from darksort.models import (
     Mod,
     OrderRule,
@@ -49,27 +51,62 @@ def window_with(qtbot, root, mods):
 def test_verified_ids_with_local_source_obey_manual_order_and_locks(tmp_path, instruction):
     patch = make_mod(tmp_path, instruction.source, "Local", Source.LOCAL)
     main = make_mod(tmp_path, instruction.target, "Original")
-    available = [patch, main]
-    a, b = map(ProfileEntry.from_mod, available)
-    profile = Profile("test", "test", [a, b])
+    others = [
+        make_mod(tmp_path, rule.target, rule.target)
+        for rule in PAIRS if rule.source == instruction.source and rule != instruction
+    ]
+    available = [patch, main, *others]
+    a, b, *siblings = map(ProfileEntry.from_mod, available)
+    profile = Profile("test", "test", [a, b, *siblings])
     rows = resolve_entries(profile.entries, available)
     assert not list(author_problems(profile, rows, available))
     assert a.reference.startswith("local:")
-    profile.entries = [b, a]
-    rows = rows[::-1]
+    profile.entries = [b, a, *siblings]
+    rows = resolve_entries(profile.entries, available)
     (issue,) = author_problems(profile, rows, available)
     assert issue.level == "warning" and issue.companion == ("move", instruction.target)
-    assert preview_order(profile, rows, {}).entries == (a, b)
-    assert preview_order(profile, rows, None).entries == (b, a)
+    assert preview_order(profile, rows, {}).entries == (a, b, *siblings)
+    assert preview_order(profile, rows, None).entries == (b, a, *siblings)
     profile.rules = [OrderRule(b.reference, a.reference)]
     override = preview_order(profile, rows, {})
-    assert override.entries == (b, a) and not override.blockers
+    assert override.entries == (b, a, *siblings) and not override.blockers
     assert "保留用户规则" in override.notices[0]
     assert next(author_problems(profile, rows, available)).companion is None
     profile.rules = []
     profile.locks = [ProfileLock("锁定", (b.id, a.id))]
-    assert preview_order(profile, rows, {}).entries == (b, a)
+    assert preview_order(profile, rows, {}).entries == (b, a, *siblings)
     assert next(author_problems(profile, rows, available)).companion is None
+
+
+def test_translation_has_four_independent_chapters_and_no_implicit_activation(tmp_path):
+    translation = make_mod(tmp_path, "2430609285", "translation")
+    numbers = ("901109970", "901942805", "1087665130", "2415700604")
+    available = [translation] + [make_mod(tmp_path, wid, wid) for wid in numbers[:3]]
+    profile = Profile("test", "test", [ProfileEntry.from_mod(translation)])
+    rows = resolve_entries(profile.entries, available)
+    cards = list(author_problems(profile, rows, available))
+    assert len({c.key for c in cards}) == 4
+    assert {c.companion for c in cards} == {
+        ("add", numbers[0]), ("add", numbers[1]), ("add", numbers[2]), ("workshop", numbers[3]),
+    }
+    assert len(preview_order(profile, rows, {}).entries) == 1
+    profile.entries.append(ProfileEntry.from_mod(available[1]))
+    rows = resolve_entries(profile.entries, available)
+    assert {c.key for c in author_problems(profile, rows, available)} == {
+        c.key for c in cards if c.companion[1] != numbers[0]
+    }
+
+
+def test_expected_override_keeps_the_warning_and_explains_which_order_is_intended(tmp_path):
+    patch, base = pair(tmp_path)
+    path = "heroes/deovolente/deovolente.info.darkest"
+    for mods, expectation in (([patch, base], "符合作者说明"), ([base, patch], "相反")):
+        entries = resolve_entries(list(map(ProfileEntry.from_mod, mods)), mods)
+        providers = tuple(Provider(i, m, path, 1, True) for i, m in enumerate(mods, 1))
+        hit = Conflict(path, providers, FileStatus.OVERWRITE, providers[0])
+        problem, = file_problems(entries, ConflictReport(conflicts=(hit,)))
+        assert problem.level == "warning" and expectation in problem.advice
+        assert problem.order_pair == tuple(row.entry.id for row in entries)
 
 
 def test_id_not_just_name_and_no_duplicate_when_unresolved_or_covered_by_manual_rule(tmp_path):

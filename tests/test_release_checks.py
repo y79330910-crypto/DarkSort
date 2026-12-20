@@ -10,6 +10,7 @@ import vdf
 
 from darksort.adapters import saves
 from darksort.conflicts import FileStatus, analyze_conflicts, read_manifest
+from darksort.diagnostics import installation_problems
 from darksort.local_mods import folder_name
 from darksort.models import Mod, ProfileEntry, ResolvedEntry, ScanRoot, Source
 from darksort.resource_import import relative_path
@@ -25,6 +26,31 @@ def _entry(root, files, listed):
     (root / "modfiles.txt").write_text("\n".join(f"{rel} 3" for rel in listed), encoding="utf-8")
     mod = Mod(str(root), Source.LOCAL, root.name)
     return ResolvedEntry(ProfileEntry.from_mod(mod), mod)
+
+
+def test_standalone_tool_warning_is_narrow_cached_and_never_executes_files(tmp_path):
+    parent = tmp_path / "mods"
+    parent.mkdir()
+    for name in ("tool", "legacy", "script", "dll", "declared"):
+        folder = parent / name
+        folder.mkdir()
+        if name != "script":
+            (folder / "extension.dll").write_bytes(b"test")
+        if name != "dll":
+            (folder / "Install.cmd").write_text('echo ran > "%~dp0ran.txt"', encoding="ascii")
+        if name == "legacy":
+            (folder / "heroes").mkdir()
+        if name == "declared":
+            (folder / "project.xml").write_text("<project><Title>ok</Title></project>", encoding="ascii")
+    for expected_hits in (0, 5):
+        result = scan([ScanRoot(parent, Source.LOCAL)], tmp_path / "cache.db")
+        assert len(result.mods) == 5 and result.cache_hits == expected_hits
+        tool, = [m for m in result.mods if m.standalone_tool]
+        assert tool.name == "tool" and "外部工具" in tool.warnings[0]
+        entries = [ResolvedEntry(ProfileEntry.from_mod(mod), mod) for mod in result.mods]
+        issue, = installation_problems(entries, None)
+        assert issue.level == "warning" and "独立安装" in issue.title
+    assert not list(parent.rglob("ran.txt"))
 
 
 def test_only_exact_system_file_basenames_are_exempt_on_both_sides(tmp_path):

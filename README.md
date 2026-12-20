@@ -121,7 +121,17 @@ uv run darksort
 
 右键「设置前置…」为一个 Mod 指定依赖。加入计划时会同时补齐可定位的前置。移出该 Mod 后，前置继续启用。若前置仍被其他计划条目需要，DarkSort 会提示这些条目。
 
-另外，DarkSort 按原生工坊 ID 或本地 project.xml 中的 PublishedFileId 核对三条作者说明：[幻术师](https://steamcommunity.com/sharedfiles/filedetails/?id=3025352993)和[另一版本](https://steamcommunity.com/sharedfiles/filedetails/?id=3025596654)在 [Lilith](https://steamcommunity.com/sharedfiles/filedetails/?id=2200558948) 上方；[降低出现率补丁](https://steamcommunity.com/sharedfiles/filedetails/?id=2519188875)在[谢肉祭本体](https://steamcommunity.com/sharedfiles/filedetails/?id=2508871194)上方。按名称相似或手工关联的网页不触发。缺少时可打开工坊，已安装可预览补入，顺序反了可预览移动。确认只改变草稿，Ctrl+Z 撤销。智能排序优先保留用户规则与联锁；这些配套提醒并不是完整的工坊依赖数据库。
+另按工坊原生 ID 或本地 project.xml 中的 PublishedFileId 核对九条作者配套关系。名字相似或手工关联的网页不触发。这不是完整的工坊依赖数据库。
+
+| 上方条目 | 下方所需条目 |
+| --- | --- |
+| [幻术师](https://steamcommunity.com/sharedfiles/filedetails/?id=3025352993)或[另一版本](https://steamcommunity.com/sharedfiles/filedetails/?id=3025596654) | [Lilith](https://steamcommunity.com/sharedfiles/filedetails/?id=2200558948) |
+| [谢肉祭降低出现率补丁](https://steamcommunity.com/sharedfiles/filedetails/?id=2519188875) | [谢肉祭本体](https://steamcommunity.com/sharedfiles/filedetails/?id=2508871194) |
+| [黍 TE 强化补丁](https://steamcommunity.com/sharedfiles/filedetails/?id=3632659144) | [工坊原版黍](https://steamcommunity.com/sharedfiles/filedetails/?id=3604209591)，不要与已经集成强化包的副本叠加 |
+| [贴吧怪癖红沟更新补丁](https://steamcommunity.com/sharedfiles/filedetails/?id=3787794002) | [贴吧怪癖本体](https://steamcommunity.com/sharedfiles/filedetails/?id=2416133187) |
+| [禁忌黑暗怪物传汉化](https://steamcommunity.com/sharedfiles/filedetails/?id=2430609285) | 四章：[遗迹](https://steamcommunity.com/sharedfiles/filedetails/?id=901109970)、[兽窟](https://steamcommunity.com/sharedfiles/filedetails/?id=901942805)、[海湾](https://steamcommunity.com/sharedfiles/filedetails/?id=1087665130)、[荒野](https://steamcommunity.com/sharedfiles/filedetails/?id=2415700604) |
+
+缺少时可打开工坊，已安装可预览补入，顺序反了可预览移动。确认只改变草稿，Ctrl+Z 撤销。智能排序优先保留用户规则与联锁。仍有黄标时，先看说明是否为作者预期的覆盖，不要为了消除黄标对调配套项。
 
 ## 智能排序
 

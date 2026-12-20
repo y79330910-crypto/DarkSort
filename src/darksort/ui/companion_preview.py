@@ -79,7 +79,7 @@ def resolve_companion(owner, problem):
         owner.error("无法调整配套 Mod", str(exc))
         return
     title = "补入前置" if selected else "调整配套顺序"
-    introduction = [problem.message]
+    introduction = [problem.message, problem.details.partition("\n")[0]]
     if selected:
         introduction.extend([f"选用{selected.source.label}：{selected.name}", selected.path])
     introduction.extend([

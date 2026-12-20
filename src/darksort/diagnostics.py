@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Literal
 
+from darksort.companions import companion_order_hint
 from darksort.conflicts import ConflictReport, FileStatus
 from darksort.models import ResolvedEntry
 
@@ -47,6 +48,12 @@ def installation_problems(entries: list[ResolvedEntry], report: ConflictReport |
             )
         else:
             seen[row.mod.key] = identity
+            if row.mod.standalone_tool:
+                yield PlanProblem(
+                    "warning", "疑似独立安装工具", f"「{row.mod.name}」没有普通 Mod 的安装结构。",
+                    "请核对作者说明。仅将工具目录加入计划不会运行安装程序。",
+                    ((identity, "核对用途"),), "\n".join(row.mod.warnings),
+                )
             if row.mod.key in unavailable:
                 yield PlanProblem(
                     "error", "找不到 Mod 文件夹", f"「{name}」的文件夹打不开。",
@@ -80,15 +87,17 @@ def explain_files(entries: list[ResolvedEntry], report: ConflictReport):
             resource = {".info.darkest": "英雄数值", ".art.darkest": "英雄外观"}
             name = next((label for suffix, label in resource.items() if hit.path.endswith(suffix)), "英雄设置")
             order_pair = None
+            hint = ""
             if len(candidates) == 2:
                 loser = next(p for p in candidates if p != winner)
+                hint = companion_order_hint(winner.mod, loser.mod)
                 first, second = entries[winner.rank - 1].entry, entries[loser.rank - 1].entry
                 if first.reference != second.reference:
                     order_pair = (first.id, second.id)
             yield PlanProblem(
                 "warning", f"{name}文件被覆盖",
                 f"「{winner.mod.name}」排得更靠上，游戏用它的这份文件。",
-                "想用另一份，把对应的 Mod 放到上面。",
+                hint or "想用另一份，把对应的 Mod 放到上面。",
                 tuple((entries[p.rank - 1].entry.id, "生效" if p == winner else "被覆盖")
                       for p in candidates), hit.path, order_pair=order_pair,
             )

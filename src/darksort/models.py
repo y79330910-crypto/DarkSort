@@ -56,6 +56,7 @@ class Mod:
     hero_definitions: tuple[str, ...] = ()
     skin_targets: tuple[str, ...] = ()
     skin_files: tuple[str, ...] = ()
+    standalone_tool: bool = False
 
     @property
     def key(self) -> str:
