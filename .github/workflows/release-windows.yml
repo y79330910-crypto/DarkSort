@@ -60,7 +60,12 @@ jobs:
           if (-not $env:DARKSORT_SIGNING_KEY) { throw 'DARKSORT_UPDATE_SIGNING_KEY is required.' }
           $stored = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,body
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --verify-tag --generate-notes --title "DarkSort $tag"
+            $changes = Join-Path $env:GITHUB_WORKSPACE "docs/releases/$version.md"
+            $notesArgs = @('--generate-notes')
+            if (Test-Path -LiteralPath $changes -PathType Leaf) {
+              $notesArgs = @('--notes-file', $changes)
+            }
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --verify-tag @notesArgs --title "DarkSort $tag"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $stored = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,body
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
