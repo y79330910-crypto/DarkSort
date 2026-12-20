@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import stat
 from dataclasses import dataclass
@@ -28,10 +29,17 @@ MAX_PACKAGE_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 8192
 
 
+def reserved_name(part: str) -> bool:
+    """Use Windows rules on all hosts, including Python 3.12 build machines."""
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
 def relative_path(text: str) -> str:
     relative = safe_relative(text)
     if relative is None or any(
-        part.rstrip(" .") != part or PureWindowsPath(part).is_reserved()
+        part.rstrip(" .") != part or reserved_name(part)
         or any(char in part for char in '<>"|?*')
         for part in relative.split("/")
     ):

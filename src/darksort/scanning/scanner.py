@@ -8,6 +8,7 @@ from darksort.models import ScanIssue, ScanResult, ScanRoot, Source
 from darksort.scanning.cache import ScanCache, signature
 from darksort.scanning.content import inspect_resources
 from darksort.scanning.metadata import parse_mod
+from darksort.scanning.workshop_status import check_workshop_versions
 
 
 def scan(
@@ -97,6 +98,10 @@ def scan(
                 result.mods.append(inspect_resources(parse_mod(folder, source), cancelled))
             except OSError as exc:
                 result.issues.append(ScanIssue(str(folder), f"读取失败：{exc}"))
+        if not result.cancelled and not cancelled():
+            check_workshop_versions(result)
+        else:
+            result.cancelled = True
         progress(total, total, "完成")
         duplicates: dict[str, list] = {}
         for mod in result.mods:

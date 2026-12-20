@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -13,6 +14,16 @@ from darksort.models import Mod, ResolvedEntry
 MAX_MANIFEST = 16 * 1024 * 1024
 MAX_COMPARE_BYTES = 64 * 1024 * 1024
 METADATA = {"modfiles.txt", "project.xml", "preview_icon.png", "preview.png", "preview.jpg"}
+SYSTEM_FILES = {"desktop.ini", "thumbs.db", ".ds_store"}
+CONTROL_CHAR = re.compile(r"[\x00-\x1f]")
+MAX_DIGESTS = 8192
+DigestCache = dict[str, tuple[tuple[int, ...], bytes]]
+
+
+def ignored_file(relative: str) -> bool:
+    """Manager metadata lives at the root; OS sidecars can occur at any depth."""
+    key = relative.casefold()
+    return key in METADATA or key.rsplit("/", 1)[-1] in SYSTEM_FILES
 
 
 class FileStatus(StrEnum):
@@ -75,7 +86,7 @@ def safe_relative(text: str) -> str | None:
     parts = text.replace("\\", "/").split("/")
     if (
         any(part in ("", ".", "..") or ":" in part for part in parts)
-        or any(ord(char) < 32 for char in text)
+        or CONTROL_CHAR.search(text)
     ):
         return None
     return "/".join(parts)
@@ -94,40 +105,38 @@ def read_manifest(path: Path) -> set[str]:
         relative = safe_relative(parts[0])
         if relative is None:
             raise ValueError(f"第 {number} 行包含不安全的路径。")
-        if relative.casefold() not in METADATA:
+        if not ignored_file(relative):
             result.add(relative)
     return result
 
 
 def file_inventory(root: Path, cancelled, issues: list[str]) -> dict[str, int]:
+    """Reuse directory entry metadata on Windows, without trusting last scan's files."""
     result = {}
-    for directory, folders, files in os.walk(
-        root, followlinks=False, onerror=lambda exc: issues.append(str(exc))
-    ):
-        if cancelled():
-            break
-        parent = Path(directory)
-        folders[:] = [
-            name for name in folders
-            if not name.startswith(".") and name.casefold() != "_template"
-            and not (parent / name).is_symlink() and not (parent / name).is_junction()
-        ]
-        for name in files:
-            if cancelled():
-                break
-            relative = (parent / name).relative_to(root).as_posix()
-            if relative.casefold() in METADATA or name.startswith("."):
-                continue
-            path = parent / name
-            try:
-                info = path.lstat()
-                if (
-                    stat.S_ISREG(info.st_mode)
-                    and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                ):
-                    result[relative] = info.st_size
-            except OSError as exc:
-                issues.append(f"{relative} · {exc}")
+    pending = [(os.fspath(root), "")]
+    while pending and not cancelled():
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as children:
+                for child in children:
+                    if cancelled():
+                        return result
+                    if child.name.startswith("."):
+                        continue
+                    relative = prefix + child.name
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        issues.append(f"{relative} · {exc}")
+                        continue
+                    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
+                    if stat.S_ISDIR(info.st_mode) and child.name.casefold() != "_template":
+                        pending.append((child.path, relative + "/"))
+                    elif stat.S_ISREG(info.st_mode) and not ignored_file(relative):
+                        result[relative] = info.st_size
+        except OSError as exc:
+            issues.append(str(exc))
     return result
 
 
@@ -146,7 +155,43 @@ def additive_resource(relative: str) -> bool:
     )
 
 
-def same_content(providers: tuple[Provider, ...], cancelled) -> bool:
+def _file_stamp(path: Path, size: int) -> tuple[int, ...] | None:
+    info = path.lstat()
+    if (
+        info.st_size != size or not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        return None
+    return info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _content_digest(path: Path, size: int, cancelled, cache: DigestCache | None) -> bytes | None:
+    # Only content comparisons reuse work. Every pass still inventories all directories.
+    before = _file_stamp(path, size)
+    if before is None:
+        return None
+    key = str(path)
+    if cache is not None and (hit := cache.get(key)) and hit[0] == before:
+        return hit[1]
+    digest = hashlib.sha256()
+    read = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            read += len(chunk)
+            if cancelled() or read > size:
+                return None
+            digest.update(chunk)
+    if read != size or _file_stamp(path, size) != before:
+        return None
+    result = digest.digest()
+    if cache is not None:
+        if len(cache) >= MAX_DIGESTS:
+            cache.clear()
+        cache[key] = (before, result)
+    return result
+
+
+def same_content(providers: tuple[Provider, ...], cancelled, cache: DigestCache | None = None) -> bool:
     sizes = {provider.size for provider in providers}
     if len(sizes) != 1 or None in sizes or sum(p.size for p in providers) > MAX_COMPARE_BYTES:
         return False
@@ -155,17 +200,10 @@ def same_content(providers: tuple[Provider, ...], cancelled) -> bool:
         if cancelled():
             return False
         try:
-            digest = hashlib.sha256()
-            read = 0
-            with provider.path.open("rb") as stream:
-                while chunk := stream.read(1024 * 1024):
-                    read += len(chunk)
-                    if cancelled() or read > provider.size:
-                        return False
-                    digest.update(chunk)
-            if read != provider.size:
+            digest = _content_digest(provider.path, provider.size, cancelled, cache)
+            if digest is None:
                 return False
-            hashes.add(digest.digest())
+            hashes.add(digest)
         except OSError:
             return False
         if len(hashes) > 1:
@@ -173,7 +211,7 @@ def same_content(providers: tuple[Provider, ...], cancelled) -> bool:
     return len(hashes) == 1
 
 
-def classify(providers: tuple[Provider, ...], cancelled) -> tuple[FileStatus, Provider | None]:
+def classify(providers: tuple[Provider, ...], cancelled, cache=None) -> tuple[FileStatus, Provider | None]:
     if any(p.size is None and p.listed for p in providers):
         return FileStatus.MISSING, None
     admitted = tuple(p for p in providers if p.listed)
@@ -184,9 +222,9 @@ def classify(providers: tuple[Provider, ...], cancelled) -> tuple[FileStatus, Pr
     if verified and additive_resource(admitted[0].relative):
         return FileStatus.ADDITIVE, None
     if verified and proven_hero_path(admitted[0].relative):
-        label = FileStatus.HERO_IDENTICAL if same_content(admitted, cancelled) else FileStatus.OVERWRITE
+        label = FileStatus.HERO_IDENTICAL if same_content(admitted, cancelled, cache) else FileStatus.OVERWRITE
         return label, admitted[0]
-    if same_content(providers, cancelled):
+    if same_content(providers, cancelled, cache):
         return FileStatus.IDENTICAL, None
     return FileStatus.UNKNOWN, None
 
@@ -196,6 +234,7 @@ def analyze_conflicts(
     *,
     progress=lambda *_: None,
     cancelled=lambda: False,
+    digest_cache: DigestCache | None = None,
 ) -> ConflictReport:
     groups: dict[str, list[Provider]] = defaultdict(list)
     issues = []
@@ -225,6 +264,12 @@ def analyze_conflicts(
             detail = "未找到清单" if isinstance(exc, FileNotFoundError) else str(exc)
             issues.append(f"{mod.name} · {detail}，仅显示物理路径候选。")
         inventory = file_inventory(root, cancelled, issues)
+        if cancelled():
+            return ConflictReport(cancelled=True)
+        if manifest is not None:
+            # A differently capitalized path in a Windows manifest is not a missing file.
+            actual = {path.casefold(): path for path in inventory}
+            manifest = {actual.get(path.casefold(), path) for path in manifest}
         paths = inventory.keys() if manifest is None else inventory.keys() | manifest
         for relative in sorted(paths):
             listed = None if manifest is None else relative in manifest
@@ -241,6 +286,8 @@ def analyze_conflicts(
             p.listed and p.size is None for p in providers
         ):
             continue
-        status, winner = classify(providers, cancelled)
+        status, winner = classify(providers, cancelled, digest_cache)
         conflicts.append(Conflict(providers[0].relative, providers, status, winner))
+    if cancelled():
+        return ConflictReport(cancelled=True)
     return ConflictReport(tuple(conflicts), tuple(dict.fromkeys(issues)), unavailable=tuple(unavailable))

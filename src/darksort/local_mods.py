@@ -1,7 +1,7 @@
 import re
 import shutil
 import stat
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as Xml
 
@@ -10,7 +10,7 @@ from defusedxml.common import DefusedXmlException
 
 from darksort.file_replacements import game_installation
 from darksort.models import MAX_LOCAL_TITLE_BYTES, Source
-from darksort.resource_import import contained_path, is_redirect
+from darksort.resource_import import contained_path, is_redirect, reserved_name
 from darksort.scanning.metadata import MAX_PROJECT_SIZE, parse_mod
 from darksort.search import search_text, unique_title
 from darksort.workshop import workshop_id
@@ -38,7 +38,7 @@ def local_installation(mod, roots) -> Path:
 
 def folder_name(title: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)[:80].strip(" .")
-    if not name or PureWindowsPath(name).is_reserved() or name.casefold() in (
+    if not name or reserved_name(name) or name.casefold() in (
         "downloads", "temp", "downloading",
     ):
         name = f"Mod {name}".rstrip()

@@ -420,7 +420,10 @@ def require_game_stopped(*, require_steam: bool = False) -> None:
     names = {row[0].casefold() for row in rows if len(row) > 1 and row[1].isdigit()}
     if not names:
         raise OSError("无法确认游戏进程状态。")
-    if names & {"darkest.exe", "ddmodmanager.exe"} or any(
+    # The retail Steam launcher can exit while its Godot desktop process stays open.
+    if names & {
+        "darkest.exe", "ddmodmanager.exe", "dd1 mod manager.exe", "dd1 mod manager desktop.exe",
+    } or any(
         "darkest" in name and "manager" in name and name.endswith(".exe") for name in names
     ):
         raise OSError("请关闭《暗黑地牢》和官方 Mod 管理器后再重试。")

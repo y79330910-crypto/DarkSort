@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from darksort.classification import Classification
-from darksort.conflicts import analyze_conflicts
+from darksort.conflicts import DigestCache, analyze_conflicts
 from darksort.models import Profile, ResolvedEntry
 from darksort.operations import Operation, OperationLog
 from darksort.plan_query import PlanLookup, lookup_plan
@@ -124,6 +124,7 @@ class ConflictContext:
     entries: list[ResolvedEntry]
     progress: Callable[[int, int, str], None]
     cancelled: Callable[[], bool]
+    digest_cache: DigestCache | None = None
 
 
 def validate_lookup(args: dict) -> None:
@@ -160,7 +161,10 @@ def run_sort(args: dict, context: SortContext) -> ToolResult:
 
 
 def run_conflicts(_args: dict, context: ConflictContext) -> ToolResult:
-    report = analyze_conflicts(context.entries, progress=context.progress, cancelled=context.cancelled)
+    report = analyze_conflicts(
+        context.entries, progress=context.progress, cancelled=context.cancelled,
+        digest_cache=context.digest_cache,
+    )
     if report.cancelled:
         return ToolResult(report, status="cancelled")
     if report.failed:

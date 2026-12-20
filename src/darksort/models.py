@@ -87,12 +87,21 @@ class ScanIssue:
     message: str
 
 
+@dataclass(frozen=True)
+class WorkshopUpdate:
+    key: str
+    installed_at: int
+    available_at: int
+
+
 @dataclass
 class ScanResult:
     mods: list[Mod] = field(default_factory=list)
     issues: list[ScanIssue] = field(default_factory=list)
     cache_hits: int = 0
     cancelled: bool = False
+    workshop_checked: int = 0
+    workshop_updates: list[WorkshopUpdate] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
