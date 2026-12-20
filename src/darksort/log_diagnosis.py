@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
 from darksort import __version__
 from darksort.conflicts import ConflictReport, FileStatus
-from darksort.log_files import MAX_LOG_FILE_BYTES, load_log
-from darksort.models import ResolvedEntry
+from darksort.log_files import MAX_LOG_FILE_BYTES, load_log, log_sections
+from darksort.log_resources import locate_resources
+from darksort.models import Mod, ResolvedEntry
 from darksort.operations import LOG_BACKUPS, OperationLog
 from darksort.redaction import redact_diagnostic_text as _safe
 from darksort.scanning.content import RESOURCE_ROOTS
 
 REPORT_VERSION = 1
 MAX_GROUPS = 20
+MAX_CLUSTERS = 512
 MAX_REPORT_BYTES = 64_000
 LEVELS = {"FATAL": 0, "ERROR": 1, "WARNING": 2, "UNKNOWN": 3, "INFO": 4, "DEBUG": 5}
 TIMESTAMP = re.compile(r"^\[?((?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?)\]?\s*")
@@ -35,7 +37,7 @@ WORKSHOP = re.compile(
     r"(?:\bworkshop(?:[ _-]*id)?[ \t:=#]+|\bworkshop[/\\]content[/\\]262060[/\\])(\d{1,20})(?!\d)",
     re.I,
 )
-FILE_SUFFIX = r"(?:darkest|xml|json|png|atlas|loc2?|wav|bank|txt)"
+FILE_SUFFIX = r"(?:darkest|xml|json|png|atlas|skel|csv|loc2?|wav|bank|txt)"
 RESOURCE = re.compile(
     r"\b((?:" + "|".join(re.escape(root) for root in sorted(RESOURCE_ROOTS)) +
     r")[\\/][^\n\r:;'\"<>|\[\]]{1,220}?\." + FILE_SUFFIX + r")\b", re.I,
@@ -146,20 +148,29 @@ def _record(origin, location, level, message, lines, secret, *, op_id="", trace_
     )
 
 
-def _parse_text(log: TextLog, secret: str, *, origin: str = ""):
+def _parse_text(log: TextLog, secret: str, *, origin: str = "", source_lines=None):
     label = _safe(log.name, secret)[:100]
     prefix = "尾段第" if log.clipped else "第"
+    previous = None
 
     def current_record():
+        nonlocal previous
         interval = str(start) if start == end else f"{start}–{end}"
+        location = f"{label} · {prefix} {interval} 行"
+        # DD1 can repeat the very same asset error many thousands of times per raid.
+        if source_lines is not None and len(lines) == 1 and previous and previous[0] == (level, header):
+            return replace(previous[1], location=location)
         op = OP_REFERENCE.search(header) if origin else None
-        return _record(
-            origin or label, f"{label} · {prefix} {interval} 行", level, header, lines, secret,
+        result = _record(
+            origin or label, location, level, header, lines, secret,
             op_id=op[1] if op else "",
         )
+        previous = ((level, header), result) if len(lines) == 1 else None
+        return result
 
     lines, level, header, start, end = [], "UNKNOWN", "", 0, 0
-    for number, line in enumerate(log.text.splitlines(), 1):
+    source = log.text.splitlines() if source_lines is None else source_lines
+    for number, line in enumerate(source, 1):
         if not line.strip():
             continue
         content = TIMESTAMP.sub("", line, count=1)
@@ -184,6 +195,80 @@ def _parse_text(log: TextLog, secret: str, *, origin: str = ""):
         lines = [line]
     if lines:
         yield current_record()
+
+
+def _file_records(path: Path, notes: list[str], secret: str, cancelled):
+    for clipped, lines in log_sections(path, notes, cancelled):
+        yield from _parse_text(TextLog(path.name, "", clipped), secret, source_lines=lines)
+
+
+def _priority(record: _Record) -> tuple[int, int]:
+    message = record.message.casefold()
+    if "could not open eon file" in message:
+        importance = 0
+    elif "couldn't find bone:" in message or "script error (" in message:
+        importance = 1
+    elif "could not open file" in message:
+        importance = 2
+    else:
+        importance = 3
+    return LEVELS[record.level], importance
+
+
+@dataclass
+class _Bucket:
+    first: _Record
+    last: _Record
+    count: int = 1
+
+
+def _rank_records(records, notes, *, game_file=False):
+    """Hold a bounded number of samples; reserve room for late, higher-priority faults."""
+    clusters = {}
+    samples = {}
+    counts = Counter()
+    overflow = 0
+    worst = None
+    for row in records:
+        if LEVELS[row.level] > LEVELS["WARNING"]:
+            if len(samples) < MAX_GROUPS or not game_file:
+                key = row.fingerprint
+                if key in samples:
+                    samples[key].last = row
+                    samples[key].count += 1
+                else:
+                    samples[key] = _Bucket(row, row)
+            continue
+        counts[row.level] += 1
+        if "could not open eon file" in row.message.casefold():
+            counts["EON"] += 1
+        key = row.fingerprint
+        if key in clusters:
+            clusters[key].last = row
+            clusters[key].count += 1
+            continue
+        if len(clusters) == MAX_CLUSTERS:
+            if worst is None:
+                worst = max(reversed(clusters), key=lambda k: _priority(clusters[k].first))
+            if _priority(row) >= _priority(clusters[worst].first):
+                overflow += 1
+                continue
+            overflow += clusters.pop(worst).count
+            worst = None
+        clusters[key] = _Bucket(row, row)
+    if game_file:
+        notes.append(
+            f"日志记录：致命 {counts['FATAL']} · 错误 {counts['ERROR']} "
+            f"（其中 EON 打开失败 {counts['EON']}）· 警告 {counts['WARNING']}。重复行不等于独立故障。"
+        )
+    if overflow:
+        notes.append(f"分组达到上限，另有 {overflow} 条记录只计入总数。")
+    if not clusters:
+        if not samples:
+            notes.append("读取范围内没有可用的日志记录。")
+        else:
+            notes.append("读取范围内未识别出明确的错误或警告，已保留代表记录。")
+    return sorted((clusters or samples).values(), key=lambda bucket: _priority(bucket.first))
 
 
 def _operation_records(events: list[dict], secret: str):
@@ -216,6 +301,8 @@ class _PlanEvidence:
         self.installed = defaultdict(list)
         self.mod_names = defaultdict(list)
         self.resources = {}
+        self.matches = {}
+        self.checked = False
         self.names = defaultdict(list)
         for row in rows:
             mod = row.mod
@@ -253,7 +340,7 @@ class _PlanEvidence:
                     record.operation_id, record.trace_id, named_mods,
                 )
         keys = [path for path in record.resources if path in self.resources]
-        by_filename = not keys
+        by_filename = not keys and not record.resources
         if by_filename:
             keys = list(dict.fromkeys(path for name in record.filenames for path in self.names.get(name, ())))
         for key in keys[:3]:
@@ -271,17 +358,47 @@ class _PlanEvidence:
                 record.operation_id, record.trace_id, links, _safe(hit.path, self.secret),
                 "按日志补齐资源相对路径后再核实。" if candidate else RESOURCE_ADVICE.get(hit.status, ""),
             )
-        if not keys and record.resources:
-            yield DiagnosticEvidence(
-                "", "日志中的资源路径", self.scope, "unverified", "当前报告未提供这份资源的归属证据。",
-                record.operation_id, record.trace_id, resource=_safe(record.resources[0], self.secret),
-            )
+        for key in record.resources[:3]:
+            if key in self.resources:
+                continue
+            resource = _safe(key, self.secret)
+            matches = self.matches.get(key, ())
+            if not matches:
+                yield DiagnosticEvidence(
+                    "", "日志中的资源路径", self.scope, "unverified",
+                    "已扫描的 Mod 中未找到同路径文件；也可能来自原版或 DLC。" if self.checked
+                    else "当前报告未提供这份资源的归属证据。",
+                    record.operation_id, record.trace_id, resource=resource,
+                )
+                continue
+            for match in sorted(matches, key=lambda item: item.mod.key not in self.installed)[:5]:
+                mod, size = match.mod, match.size
+                links = self.installed.get(mod.key)
+                state = "计划内" if links else "已安装，未启用"
+                if not links:
+                    links = (("library:" + mod.key, _safe(mod.name, self.secret)[:110] + "（未启用）"),)
+                if not match.exact:
+                    yield DiagnosticEvidence(
+                        "", "本机同名文件 · 目录不同", self.scope, "candidate",
+                        f"{state} · 实际目录与日志不一致：{_safe(match.relative, self.secret)}",
+                        record.operation_id, record.trace_id, tuple(links[:5]), resource,
+                        "比对作者提供的目录和资源引用。仅同名，不代表游戏能加载这份文件。",
+                    )
+                    continue
+                yield DiagnosticEvidence(
+                    "", "本机同路径文件", self.scope, "confirmed",
+                    f"{state} · " + (f"{size:,} 字节" if size else "空文件（0 字节）"),
+                    record.operation_id, record.trace_id, tuple(links[:5]), resource,
+                    "核对作者说明与当时的加载顺序。空文件可能是占位，请勿直接删除。" if not size
+                    else "核对当时是否启用对应 Mod、所需前置和加载顺序。",
+                )
 
 
 def collect_diagnostics(
-    operations: OperationLog, *, external: TextLog | None = None,
+    operations: OperationLog, *, external: TextLog | Path | None = None,
     rows: tuple[ResolvedEntry, ...] = (), conflicts: ConflictReport | None = None,
     profile_name: str = "", secret: str = "",
+    installed: tuple[Mod, ...] = (), cancelled=lambda: False,
 ) -> DiagnosticReport:
     records, notes = [], []
     if external is None:
@@ -306,6 +423,8 @@ def collect_diagnostics(
             if clipped:
                 notes.append(f"{path.name} 仅读取文件尾段。")
         notes.append("操作记录限最近 200 条事件。")
+    elif isinstance(external, Path):
+        records = _file_records(external, notes, secret, cancelled)
     else:
         source = _bounded_text(external)
         records.extend(_parse_text(source, secret))
@@ -318,19 +437,18 @@ def collect_diagnostics(
         notes.append("本次未提供当前方案证据。")
     elif not conflicts or conflicts.cancelled or conflicts.failed:
         notes.append("当前方案没有完整的文件冲突检查结果。")
-    if not records:
-        notes.append("读取范围内没有可用的日志记录。")
-
-    significant = [row for row in records if LEVELS[row.level] <= LEVELS["WARNING"]]
-    if records and not significant:
-        notes.append("读取范围内未识别出明确的错误或警告，已保留代表记录。")
-    clusters: dict[tuple, list[_Record]] = defaultdict(list)
-    for row in significant or records:
-        clusters[row.fingerprint].append(row)
-    ranked = sorted(clusters.values(), key=lambda group: LEVELS[group[0].level])
+    ranked = _rank_records(records, notes, game_file=isinstance(external, Path))
+    if plan and installed and external is not None:
+        wanted = {
+            key for bucket in ranked[:MAX_GROUPS]
+            for key in bucket.first.resources[:3] if key not in plan.resources
+        }
+        plan.matches = locate_resources(wanted, installed, notes, cancelled)
+        plan.checked = True
+        notes.append("本机匹配只说明现在的文件归属，不能证明当时已启用或导致故障。")
     groups, next_id = [], 1
     for bucket in ranked[:MAX_GROUPS]:
-        first, last = bucket[0], bucket[-1]
+        first, last = bucket.first, bucket.last
         evidence = [DiagnosticEvidence(
             "", first.location, "本次日志片段", "observed", first.details,
             first.operation_id, first.trace_id,
@@ -347,13 +465,15 @@ def collect_diagnostics(
             for index, item in enumerate(evidence, next_id)
         )
         next_id += len(numbered)
-        groups.append(DiagnosticGroup(first.level, len(bucket), first.location, last.location, numbered))
+        groups.append(DiagnosticGroup(first.level, bucket.count, first.location, last.location, numbered))
     return DiagnosticReport(tuple(groups), tuple(notes), max(0, len(ranked) - len(groups)))
 
 
-def render_diagnostics(report: DiagnosticReport) -> str:
+def render_preview(report: DiagnosticReport) -> tuple[str, list[int]]:
+    """Return the single exportable text and the block offset of each *visible* group."""
     text = f"DarkSort 脱敏诊断报告 · 格式 v{REPORT_VERSION} · 应用 {__version__}\n"
     text += "\n".join(f"- {note}" for note in report.notes) + "\n"
+    starts = []
     omitted = report.omitted_groups
     for index, group in enumerate(report.groups):
         lines = [f"\n{group.level} · {group.count} 次", f"首例 {group.first}", f"末例 {group.last}"]
@@ -376,10 +496,15 @@ def render_diagnostics(report: DiagnosticReport) -> str:
         if len((text + section).encode("utf-8")) > MAX_REPORT_BYTES - 150:
             omitted += len(report.groups) - index
             break
+        starts.append(text.count("\n") + 1)
         text += section
     if omitted:
         text += f"\n还有 {omitted} 组未展示，可缩小日志范围后重新生成。\n"
-    return text
+    return text, starts
+
+
+def render_diagnostics(report: DiagnosticReport) -> str:
+    return render_preview(report)[0]
 
 
 def write_diagnostics(path: Path, text: str) -> None:
