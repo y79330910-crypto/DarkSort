@@ -14,6 +14,13 @@ class PreviewError(ValueError):
     pass
 
 
+class BlendMode(IntEnum):
+    NORMAL = 0
+    ADDITIVE = 1
+    MULTIPLY = 2
+    SCREEN = 3
+
+
 class BoneChannel(IntEnum):
     SCALE = 0
     ROTATE = 1
@@ -44,7 +51,7 @@ class Slot:
     bone: int
     color: Color
     attachment: str | None
-    additive: bool
+    blend: BlendMode
 
 
 @dataclass(frozen=True, slots=True)

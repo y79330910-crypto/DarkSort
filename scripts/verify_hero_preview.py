@@ -11,6 +11,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QTransform
 
 from darksort.hero_archive import build_catalog
+from darksort.models import Source
+from darksort.profiles import read_profile_file, resolve_entries
 from darksort.scanning.discovery import discover
 from darksort.scanning.scanner import scan
 from darksort.settings import Settings
@@ -19,6 +21,7 @@ from darksort.spine.gl import GpuRenderer, GraphicsError
 from darksort.spine.model import Mesh
 from darksort.spine.render import Preview, pose_bounds
 from darksort.storage import default_data_dir
+from darksort.ui.spine_preview import load_action
 
 SIZE = (550, 500)
 SAMPLES = (
@@ -137,10 +140,60 @@ def verify_fixture(hero, palette, action_name, mod_path, gpu):
     )
 
 
+def verify_catalog(heroes, gpu):
+    """Check the first action the UI selects, without installing any test assets."""
+    animated = still = fallback = failed = 0
+    for hero in heroes:
+        try:
+            if not hero.appearances:
+                raise ValueError("缺少外观")
+            look = hero.appearances[0]
+            action = next(iter(look.actions()), None)
+            loaded = load_action(look, action, lambda: False)
+            if not loaded.preview:
+                if loaded.portrait.isNull() or not any(loaded.portrait.constBits()[3::4]):
+                    raise ValueError(loaded.reason)
+                fallback += 1
+                print(f"STATIC {hero.id}: {loaded.reason}")
+                continue
+            preview = loaded.preview
+            clips = preview.skeleton.animations
+            clip = next((c for c in clips if c.name == action.name), clips[0] if clips else None)
+            pose = preview.pose(clip, 0)
+            bounds = pose_bounds(pose)
+            if not bounds.isValid():
+                raise ValueError("首帧缺少可见几何")
+            scale = 420 / max(bounds.width(), bounds.height())
+            camera = (
+                QTransform().translate(SIZE[0] / 2, SIZE[1] / 2).scale(scale, -scale)
+                .translate(-bounds.center().x(), -bounds.center().y())
+            )
+            raster = software_frame(preview, pose, camera)
+            if not any(raster.constBits()[3::4]):
+                raise ValueError("首帧没有可见像素")
+            if gpu:
+                gpu.bind(preview)
+                frame = gpu.draw(pose, *SIZE, camera, QColor(Qt.GlobalColor.transparent))
+                overlap = alpha_overlap(frame, raster)
+                if overlap < 0.97:
+                    raise ValueError(f"渲染轮廓不一致：{overlap:.3f}")
+            if clip and clip.duration:
+                animated += 1
+            else:
+                still += 1
+        except (ValueError, OSError) as exc:
+            failed += 1
+            print(f"FAIL {hero.id}: {exc}")
+    print(f"默认动作 {animated}，单帧 {still}，静态回退 {fallback}，失败 {failed}")
+    if failed or not animated + still:
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=default_data_dir())
     parser.add_argument("--require-gpu", action="store_true")
+    parser.add_argument("--catalog-profile", type=Path, help="按此方案检查本机完整图鉴，替代固定样本")
     options = parser.parse_args()
     app = QGuiApplication([])
     settings = Settings.load(options.data_dir)
@@ -148,11 +201,20 @@ def main():
     if not locations.games:
         parser.error("DarkSort 未找到 DD1 安装目录")
     mods = scan(locations.roots, excluded_paths=settings.excluded_paths).mods
-    ids = {mod.workshop_id: Path(mod.path) for mod in mods}
-    for hero, _, _, mod in SAMPLES:
-        if mod and mod not in ids:
-            parser.error(f"本机缺少验证样本 {hero} · Workshop {mod}")
-    heroes = {hero.id: hero for hero in build_catalog(locations.games[0], tuple(mods), ()).heroes}
+    # A local conversion may retain the original PublishedFileId. Do not silently
+    # substitute its assets for the Workshop specimen named in SAMPLES.
+    ids = {mod.workshop_id: Path(mod.path) for mod in mods if mod.source == Source.WORKSHOP}
+    rows = ()
+    if options.catalog_profile:
+        profile = read_profile_file(options.catalog_profile)
+        rows = tuple(resolve_entries(profile.entries, mods))
+        if any(not row.mod for row in rows):
+            parser.error("方案含未匹配项，请先核对本机安装")
+    else:
+        for hero, _, _, mod in SAMPLES:
+            if mod and mod not in ids:
+                parser.error(f"本机缺少验证样本 {hero} · Workshop {mod}")
+    heroes = {hero.id: hero for hero in build_catalog(locations.games[0], tuple(mods), rows).heroes}
     gpu = None
     try:
         gpu = GpuRenderer()
@@ -161,6 +223,9 @@ def main():
             raise
     try:
         print(f"Qt {app.platformName()} · {'OpenGL' if gpu else 'QPainter'}")
+        if options.catalog_profile:
+            verify_catalog(heroes.values(), gpu)
+            return
         for hero, palette, action, mod in SAMPLES:
             verify_fixture(heroes[hero], palette, action, ids[mod] if mod else None, gpu)
     finally:

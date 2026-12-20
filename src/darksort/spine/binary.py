@@ -10,6 +10,7 @@ from struct import unpack_from
 
 from darksort.spine.model import (
     Animation,
+    BlendMode,
     Bone,
     BoneChannel,
     Color,
@@ -58,6 +59,13 @@ class Reader:
         if value > 1:
             raise self.error("无效的布尔值")
         return bool(value)
+
+    def blend(self) -> BlendMode:
+        value = self.byte()
+        try:
+            return BlendMode(value)
+        except ValueError as exc:
+            raise self.error(f"不支持的插槽混合模式 {value}") from exc
 
     def uint(self) -> int:
         value = 0
@@ -137,19 +145,36 @@ class Reader:
             raise self.error(f"不支持的关键帧曲线 {kind}")
         return Curve(kind)
 
-    def track[T](self, read: Callable[[], T], *, continuous: bool = False) -> Track[T]:
+    def track[T](
+        self, read: Callable[[], T], *, continuous: bool = False, bone: bool = False,
+    ) -> Track[T]:
         count = self.count(65_536, 5)
         self.frame_count += count
         if not count or self.frame_count > 160_000:
             raise self.error("关键帧数量无效或超出上限")
         times, values, curves = [], [], []
+        split = 0
         for frame in range(count):
             times.append(self.time())
             if frame and times[-1] < times[-2]:
-                raise self.error("关键帧时间未按顺序排列")
+                if not (bone and continuous and not split and times[-1] == times[0] == 0):
+                    raise self.error("关键帧时间未按顺序排列")
+                split = frame
             values.append(read())
             if continuous and frame + 1 < count:
                 curves.append(self.curve())
+        if split:
+            # Some re-exports append a stepped copy of a *subset* of the bone keys.
+            # Keep the original interpolation only if the tail carries no new pose,
+            # time, or duration. Never sort or discard conflicting animation data.
+            first = dict(zip(times[:split], values[:split], strict=True))
+            if (
+                len(first) != split or times[-1] != times[split - 1]
+                or any(c.kind != 1 for c in curves[split - 1:])
+                or any(first.get(times[i]) != values[i] for i in range(split, count))
+            ):
+                raise self.error("关键帧时间未按顺序排列")
+            times, values, curves = times[:split], values[:split], curves[:split - 1]
         return Track(tuple(times), tuple(values), tuple(curves))
 
     def bone(self, index: int) -> Bone:
@@ -272,9 +297,9 @@ class Reader:
                 if channel in (BoneChannel.FLIP_X, BoneChannel.FLIP_Y):
                     track = self.track(self.flag)
                 elif channel == BoneChannel.ROTATE:
-                    track = self.track(lambda: self.floats(1), continuous=True)
+                    track = self.track(lambda: self.floats(1), continuous=True, bone=True)
                 else:
-                    track = self.track(lambda: self.floats(2), continuous=True)
+                    track = self.track(lambda: self.floats(2), continuous=True, bone=True)
                 animation.bones[bone, channel] = track
 
     def deforms(self, animation: Animation, skins: dict[str, Skin], slot_count: int) -> None:
@@ -358,9 +383,12 @@ class Reader:
         return animation
 
     def skeleton(self) -> Skeleton:
-        self.string()  # Export hash.
+        export_hash = self.string()
         version = self.string()
-        if version != "2.1.27":
+        # A DD1 re-export variant encodes exactly 02 20 00 (one space, null
+        # version). It still has to pass every 2.1.27 record and EOF check.
+        versionless = export_hash == " " and version is None and self.offset == 3
+        if version != "2.1.27" and not versionless:
             raise self.error(f"Spine 版本 {version or '未知'}，预览支持 2.1.27")
         self.floats(2)  # Setup width and height.
         self.nonessential = self.flag()
@@ -377,7 +405,7 @@ class Reader:
                 raise self.error("IK 约束没有骨骼")
             ik.append(Ik(chain, self.index(len(bones)), self.floats(1)[0], self.bend()))
         slots = tuple(
-            Slot(self.name(), self.index(len(bones)), self.color(), self.string(), self.flag())
+            Slot(self.name(), self.index(len(bones)), self.color(), self.string(), self.blend())
             for _ in range(self.count())
         )
         default = self.skin(len(slots), len(bones))

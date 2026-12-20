@@ -7,6 +7,7 @@ from math import acos, atan2, cos, degrees, hypot, radians, sin
 
 from darksort.spine.model import (
     Animation,
+    BlendMode,
     BoneChannel,
     Color,
     Deform,
@@ -63,7 +64,7 @@ class Draw:
     attachment: Region | Mesh
     points: tuple[Point, ...]
     color: Color
-    additive: bool
+    blend: BlendMode
     slot: int
 
 
@@ -276,7 +277,7 @@ def sample(
             if bounds is None:
                 raise PreviewError(f"图集缺少当前骨骼使用的贴图区 {attachment.path}")
             points = region_points(attachment, bone, bounds)
-        draws.append(Draw(attachment, points, color, slot.additive, index))
+        draws.append(Draw(attachment, points, color, slot.blend, index))
     bones = tuple(
         ((w.x, w.y), w.at(b.length, 0)) for w, b in zip(worlds, skeleton.bones, strict=True)
     )

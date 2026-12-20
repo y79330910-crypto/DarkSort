@@ -44,6 +44,14 @@ def loc2(key: str, title: str) -> bytes:
     )
 
 
+def test_compiled_colour_prefix_is_not_part_of_the_searchable_hero_name(tmp_path):
+    write(tmp_path, "heroes/test/test.info.darkest", "armour: .hp 3")
+    write(tmp_path, "localization/example_schinese.loc2",
+          loc2("hero_class_name_test", "<c>Ab{zy|冰霜骑士</c>"))
+    hero, = build_catalog(tmp_path, (), ()).heroes
+    assert hero.name == "冰霜骑士"
+
+
 def test_local_catalog_discovers_dlc_and_layers_replacement_textures(tmp_path):
     game = tmp_path / "game"
     write(

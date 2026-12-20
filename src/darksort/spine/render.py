@@ -13,10 +13,16 @@ from PySide6.QtGui import QImage, QPainter, QPainterPath, QTransform
 
 from darksort.spine.atlas import PM_IMAGE, Texture, load_textures, read_atlas
 from darksort.spine.binary import read_skeleton
-from darksort.spine.model import Animation, Mesh, Point, PreviewError, Skeleton
+from darksort.spine.model import Animation, BlendMode, Mesh, Point, PreviewError, Skeleton
 from darksort.spine.pose import Pose, sample
 
 QUAD_UVS = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+COMPOSITION = {
+    BlendMode.NORMAL: QPainter.CompositionMode.CompositionMode_SourceOver,
+    BlendMode.ADDITIVE: QPainter.CompositionMode.CompositionMode_Plus,
+    BlendMode.MULTIPLY: QPainter.CompositionMode.CompositionMode_Multiply,
+    BlendMode.SCREEN: QPainter.CompositionMode.CompositionMode_Screen,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +126,15 @@ class Preview:
         textures = load_textures(pages, locate_page, paths, cancelled)
         if not textures:
             raise PreviewError("骨骼与图集没有可配对的贴图区")
+        # A valid skeleton and an all-transparent placeholder PNG would otherwise
+        # run a playback timer on an empty canvas. Mixed / partial atlases are fine.
+        for texture in textures.values():
+            if cancelled():
+                raise PreviewError("预览读取已取消")
+            if any(texture.image.constBits()[3::4]):
+                break
+        else:
+            raise PreviewError("该动作匹配的纹理全部透明，请核对外观包或切换其他动作")
         return cls(skeleton, textures)
 
     def pose(self, clip: Animation | None, seconds: float, skin: str = "default") -> Pose:
@@ -155,11 +170,7 @@ class Preview:
                 continue
             image = self.image(draw.attachment.path, tuple(round(v * 255) for v in draw.color[:3]))
             painter.setOpacity(draw.color[3])
-            painter.setCompositionMode(
-                QPainter.CompositionMode.CompositionMode_Plus
-                if draw.additive
-                else QPainter.CompositionMode.CompositionMode_SourceOver
-            )
+            painter.setCompositionMode(COMPOSITION[draw.blend])
             if isinstance(draw.attachment, Mesh):
                 for triangle in self.triangles[id(draw.attachment)]:
                     paint_triangle(painter, image, draw.points, triangle)

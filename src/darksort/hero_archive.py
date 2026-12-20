@@ -10,6 +10,7 @@ from pathlib import Path
 from darksort.actor_assets import Appearance, ArtLayer, LocalAsset
 from darksort.conflicts import file_inventory, read_manifest
 from darksort.hero_details import (
+    DESCRIPTION_COLOR,
     RESISTANCES,
     EquipmentLevel,
     Skill,
@@ -493,7 +494,7 @@ def build_catalog(
             for provider in providers:
                 entries = localized.get(provider.path, {})
                 for key in keys:
-                    if title := entries.get((lang, key)):
+                    if title := DESCRIPTION_COLOR.sub("", entries.get((lang, key), "")).strip():
                         return title
         return ""
 

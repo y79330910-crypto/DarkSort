@@ -14,17 +14,27 @@ from PySide6.QtOpenGL import (
 )
 from shiboken6 import VoidPtr
 
-from darksort.spine.model import Mesh
+from darksort.spine.model import BlendMode, Mesh
 from darksort.spine.pose import Pose
 from darksort.spine.render import Preview
 
 GL_TRIANGLES = 0x0004
 GL_ONE = 1
+GL_ONE_MINUS_SRC_COLOR = 0x0301
 GL_ONE_MINUS_SRC_ALPHA = 0x0303
+GL_DST_COLOR = 0x0306
 GL_UNSIGNED_INT = 0x1405
 GL_FLOAT = 0x1406
 GL_BLEND = 0x0BE2
 GL_COLOR_BUFFER_BIT = 0x4000
+
+# Premultiplied atlas textures, composed over the preview's opaque background.
+BLEND_FACTORS = {
+    BlendMode.NORMAL: (GL_ONE, GL_ONE_MINUS_SRC_ALPHA),
+    BlendMode.ADDITIVE: (GL_ONE, GL_ONE),
+    BlendMode.MULTIPLY: (GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA),
+    BlendMode.SCREEN: (GL_ONE, GL_ONE_MINUS_SRC_COLOR),
+}
 
 QUAD_TRIANGLES = ((0, 1, 2), (0, 2, 3))
 VERTEX = """
@@ -168,11 +178,13 @@ class GpuRenderer:
             self.program.enableAttributeArray(self.uv)
             self.program.setAttributeBuffer(self.position, GL_FLOAT, 0, 2, 16)
             self.program.setAttributeBuffer(self.uv, GL_FLOAT, 8, 2, 16)
-            additive = None
+            blend = None
             for draw, offset, count in batches:
-                if additive != draw.additive:
-                    additive = draw.additive
-                    gl.glBlendFunc(GL_ONE, GL_ONE if additive else GL_ONE_MINUS_SRC_ALPHA)
+                if blend != draw.blend:
+                    blend = draw.blend
+                    source, destination = BLEND_FACTORS[blend]
+                    alpha = GL_ONE if blend == BlendMode.ADDITIVE else GL_ONE_MINUS_SRC_ALPHA
+                    gl.glBlendFuncSeparate(source, destination, GL_ONE, alpha)
                 self.program.setUniformValue(self.tint, *draw.color)
                 self.textures[draw.attachment.path].bind(0)
                 gl.glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, VoidPtr(offset))
