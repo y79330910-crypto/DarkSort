@@ -109,6 +109,7 @@ class LookupContext:
     previous: PlanLookup | None = None
     selected: str = ""
     metadata_only: bool = False
+    aliases: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ def run_lookup(args: dict, context: LookupContext) -> ToolResult:
     return ToolResult(lookup_plan(
         args["question"], context.entries, context.classifications,
         previous=context.previous, selected=context.selected, metadata_only=context.metadata_only,
+        aliases=context.aliases if not context.metadata_only else None,
     ))
 
 

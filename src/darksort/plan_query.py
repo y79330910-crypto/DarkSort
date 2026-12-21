@@ -31,6 +31,11 @@ FOLLOW_UP = re.compile(r"它|这个|这些|这一|那个|那些|刚才|上面|�
 MISSING = re.compile(r"没(?:有|加|添|装|覆盖|皮肤)|未(?:加|添|安|覆盖|找)|还缺|缺哪些|空缺|missing|without")
 ORDINAL = re.compile(r"第\s*([0-9]{1,4}|[一二两三四五六七八九十]{1,3})\s*(?:个|项|条)")
 PLAN_NUMBER = re.compile(r"#\s*(\d{1,4})(?!\d)")
+# Search aliases only. Neither names nor nicknames establish dependencies.
+NICKNAMES = {
+    "3025352993": ("幻术师", "mesmer"), "3025596654": ("幻术师", "mesmer"),
+    "2200558948": ("莉莉丝", "莉莉絲", "lilith"),
+}
 INTERPRET = re.compile(r"解释|分析|为什么|是否兼容|有冲突吗|能一起用|怎么用|what does|explain")
 CATALOG = re.compile(r"哪些|哪几|几个|多少|当前|现在|已启用|已装|我加|我装|方案|列出|清单|整理|统计|\b(?:which|list|installed)\b")
 PLAN_CONTENTS = re.compile(
@@ -107,6 +112,15 @@ def names_for_heroes(heroes) -> str:
 
 def mod_name(row) -> str:
     return row.mod.name if row.mod else row.entry.name
+
+
+def local_names(row, aliases):
+    key = row.mod.reference if row.mod else row.entry.reference
+    wid = (row.mod.workshop_id if row.mod else "") or row.entry.workshop_id or ""
+    for name in ((aliases or {}).get(key, ""), *NICKNAMES.get(wid, ())):
+        value = search_text(name)
+        if len(value) >= (4 if value.isascii() else 2):
+            yield value
 
 
 def line_for(number, row) -> str:
@@ -209,7 +223,7 @@ def skin_coverage(entries, classifications, hero_filter=()):
 
 def lookup_plan(
     question: str, rows: list[ResolvedEntry], classifications: dict[str, Classification],
-    *, previous: PlanLookup | None = None, selected: str = "", metadata_only: bool = False,
+    *, previous: PlanLookup | None = None, selected: str = "", metadata_only: bool = False, aliases=None,
 ) -> PlanLookup | None:
     query = search_text(question)
     entries = list(enumerate(rows, 1))
@@ -220,6 +234,22 @@ def lookup_plan(
         if name in query or hero in query
     ))
     target = find_target(query, entries, previous, selected)
+    if not metadata_only and not (PLAN_NUMBER.search(query) or ORDINAL.search(query)):
+        generic = {word for terms in TOPICS.values() for word in terms}
+        matched = [
+            (length, n, row) for n, row in entries
+            if (length := max((len(term) for term in local_names(row, aliases)
+                               if term not in generic and term in query), default=0))
+        ]
+        if matched:
+            longest = max(length for length, _, _ in matched)
+            choices = [(n, row) for length, n, row in matched if length == longest]
+            if len(choices) > 1:
+                return PlanLookup(
+                    "此名称对应多个 Mod，请按 #序号 确认。\n" + "\n".join(line_for(n, r) for n, r in choices[:16]),
+                    tuple(row.entry.id for _, row in choices[:16]),
+                )
+            target = choices[0][1].entry.id
     missing = MISSING.search(query) and ("skins" in topics or (previous and "skins" in previous.topics))
     if entries and (missing or topics) and not target and not any(row.mod for _, row in entries):
         return PlanLookup("当前方案的 Mod 还没有匹配到本机安装。先扫描 Mod，再查皮肤或分类。", topics=topics)

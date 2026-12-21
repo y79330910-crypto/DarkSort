@@ -57,6 +57,8 @@ def preview_order(
     classifications: dict[str, Classification] | None = None,
     *,
     preferences: dict[int, int] | None = None,
+    explicit_moves: frozenset[int] = frozenset(),
+    file_preferences: frozenset[tuple[int, int]] = frozenset(),
     installed_names: dict[str, str] | None = None,
     tags: dict[str, tuple[str, ...]] | None = None,
     colors: dict[str, str] | None = None,
@@ -168,9 +170,11 @@ def preview_order(
             connect(a, b, first, second, pair.evidence)
             manual[first].append(f"作者建议在 {pair.name} 上方")
             manual[second].append(f"作者建议在 {resolved[first].entry.name} 下方")
-    anchors, skin_reasons = pair_skins(resolved, categories, owner, successors, indegree, notices)
+    anchors, skin_reasons = pair_skins(
+        resolved, categories, owner, successors, indegree, notices, file_preferences, explicit_moves,
+    )
     movable = {
-        index for index in indegree if classifications is None or indegree[index]
+        index for index in indegree if classifications is None or indegree[index] or index in explicit_moves
         or successors[index] or any(
             member in categories and categories[member].category is not None for member in units[index]
         )
@@ -254,7 +258,9 @@ def preview_order(
     return OrderPreview(ordered, tuple(notices), (), tuple(decisions), tuple(problems))
 
 
-def pair_skins(resolved, categories, owner, successors, indegree, notices):
+def pair_skins(
+    resolved, categories, owner, successors, indegree, notices, file_preferences=frozenset(), scope=frozenset(),
+):
     heroes = defaultdict(list)
     for index, classification in categories.items():
         if classification.category is Category.HERO:
@@ -270,21 +276,29 @@ def pair_skins(resolved, categories, owner, successors, indegree, notices):
             matches = heroes.get(hero, [])
             if len(matches) == 1:
                 targets.add(matches[0])
-            elif len(matches) > 1:
+            elif len(matches) > 1 and (not scope or index in scope or not scope.isdisjoint(matches)):
                 notices.append(f"{row.entry.name} 的人物标识 {hero} 对应多个 Mod，请用规则指定。")
         linked = []
         skin_unit = owner[index]
         for target in sorted(targets):
             title = resolved[target].entry.name
             hero_unit = owner[target]
+            visible = not scope or index in scope or target in scope
             if hero_unit == skin_unit:
                 if index < target:
                     linked.append(target)
-                else:
+                elif visible:
                     notices.append(f"{row.entry.name} 与 {title} 的皮肤顺序由联锁固定。")
                 continue
             if reachable(successors, hero_unit, skin_unit):
-                notices.append(f"{row.entry.name} 与 {title} 的皮肤顺序受到自定义规则约束。")
+                if visible:
+                    notices.append(f"{row.entry.name} 与 {title} 的皮肤顺序受到自定义规则约束。")
+                continue
+            if (target, index) in file_preferences:
+                notices.append(
+                    f"本次手动选定原 #{target + 1} 优先，不自动把皮肤 #{index + 1} 放在它上方。"
+                    "皮肤的部分效果可能改变。"
+                )
                 continue
             if hero_unit not in successors[skin_unit]:
                 successors[skin_unit][hero_unit] = (index, target, "皮肤资源匹配人物")

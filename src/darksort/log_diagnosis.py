@@ -8,7 +8,7 @@ from typing import Literal
 
 from darksort import __version__
 from darksort.conflicts import ConflictReport, FileStatus
-from darksort.log_files import MAX_LOG_FILE_BYTES, load_log, log_sections
+from darksort.log_files import MAX_LOG_FILE_BYTES, load_log, log_sections, pasted_sections
 from darksort.log_resources import locate_resources
 from darksort.models import Mod, ResolvedEntry
 from darksort.operations import LOG_BACKUPS, OperationLog
@@ -62,6 +62,7 @@ class TextLog:
     name: str
     text: str
     clipped: bool = False
+    extended: bool = False
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,11 @@ def _parse_text(log: TextLog, secret: str, *, origin: str = "", source_lines=Non
 def _file_records(path: Path, notes: list[str], secret: str, cancelled):
     for clipped, lines in log_sections(path, notes, cancelled):
         yield from _parse_text(TextLog(path.name, "", clipped), secret, source_lines=lines)
+
+
+def _paste_records(log: TextLog, notes: list[str], secret: str, cancelled):
+    for clipped, lines in pasted_sections(log.text, notes, cancelled):
+        yield from _parse_text(TextLog(log.name, "", clipped or log.clipped), secret, source_lines=lines)
 
 
 def _priority(record: _Record) -> tuple[int, int]:
@@ -425,6 +431,8 @@ def collect_diagnostics(
         notes.append("操作记录限最近 200 条事件。")
     elif isinstance(external, Path):
         records = _file_records(external, notes, secret, cancelled)
+    elif external.extended:
+        records = _paste_records(external, notes, secret, cancelled)
     else:
         source = _bounded_text(external)
         records.extend(_parse_text(source, secret))
@@ -437,7 +445,9 @@ def collect_diagnostics(
         notes.append("本次未提供当前方案证据。")
     elif not conflicts or conflicts.cancelled or conflicts.failed:
         notes.append("当前方案没有完整的文件冲突检查结果。")
-    ranked = _rank_records(records, notes, game_file=isinstance(external, Path))
+    ranked = _rank_records(
+        records, notes, game_file=isinstance(external, Path) or (isinstance(external, TextLog) and external.extended),
+    )
     if plan and installed and external is not None:
         wanted = {
             key for bucket in ranked[:MAX_GROUPS]

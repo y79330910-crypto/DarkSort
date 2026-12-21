@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Callable, Set
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -18,7 +19,7 @@ from darksort.ai_client import (
 )
 from darksort.conflicts import ConflictReport
 from darksort.diagnostics import PlanProblem
-from darksort.models import Profile
+from darksort.models import Profile, ScanResult, Source
 from darksort.operations import Operation, OperationLog, format_operation
 from darksort.plan_query import PlanLookup
 from darksort.redaction import redact_diagnostic_text
@@ -34,19 +35,22 @@ from darksort.tool_runtime import (
 )
 
 if TYPE_CHECKING:
-    from darksort.log_diagnosis import DiagnosticEvidence, TextLog
+    from darksort.log_diagnosis import DiagnosticEvidence, DiagnosticReport, TextLog
 
 OPERATIONS_READ = "operations.read"
 DIAGNOSIS_READ = "diagnostics.read"
-LOCAL_READ_PERMISSIONS = frozenset({PLAN_READ, FILES_READ, OPERATIONS_READ, DIAGNOSIS_READ})
+WORKSHOP_READ = "workshop.read"
+LOCAL_READ_PERMISSIONS = frozenset({PLAN_READ, FILES_READ, OPERATIONS_READ, DIAGNOSIS_READ, WORKSHOP_READ})
 SCOPE_TOOLS = {
     "plan": ("plan_lookup", "plan_order", "plan_rules"),
     "conflicts": ("conflicts_evidence",),
+    "workshop": ("workshop_updates",),
     "diagnostics": ("operations_list", "operations_trace", "diagnostics_report"),
 }
 SCOPE_LABELS = {
     "plan": "当前方案和排序规则",
     "conflicts": "当前冲突证据",
+    "workshop": "本机工坊版本差异（含未启用项）",
     "diagnostics": "最近操作记录、异常追踪和诊断报告",
 }
 MAX_TOOL_CALLS = 6
@@ -76,6 +80,8 @@ class AssistantData:
     external_log: TextLog | None = None
     secret: str = field(default="", repr=False)
     request_trace: str = ""
+    scan: ScanResult | None = None
+    prepared_report: DiagnosticReport | None = None
 
     @cached_property
     def plan_rows(self) -> dict:
@@ -95,6 +101,8 @@ class AssistantData:
     def diagnosis(self):
         from darksort.log_diagnosis import collect_diagnostics
 
+        if self.prepared_report is not None:
+            return self.prepared_report
         return collect_diagnostics(
             self.operations,
             external=self.external_log,
@@ -204,18 +212,19 @@ def conflict_evidence(args: dict, data: AssistantData) -> ToolResult:
         return ToolResult(
             status="invalid", code="TOOL_INVALID_ARGUMENTS", message="方案序号超出范围。"
         )
-    problems = data.problems
+    problems = list(enumerate(data.problems, 1))
     if number:
         identity = data.lookup.entries[number - 1].entry.id
         problems = tuple(
-            problem for problem in problems if any(key == identity for key, _ in problem.targets)
+            (i, problem) for i, problem in problems if any(key == identity for key, _ in problem.targets)
         )
 
-    def item(i, problem):
+    def item(_index, record):
+        i, problem = record
         related = tuple(
             (key, data.plan_rows[key][1]) for key, _ in problem.targets if key in data.plan_rows
         )[:6]
-        return evidence_item(
+        evidence = evidence_item(
             DiagnosticEvidence(
                 f"E{i:03d}",
                 "冲突排查",
@@ -228,10 +237,40 @@ def conflict_evidence(args: dict, data: AssistantData) -> ToolResult:
             ),
             data,
         )
+        evidence["level"] = problem.level
+        evidence["roles"] = [
+            {"number": data.plan_rows[k][0], "role": role}
+            for k, role in problem.targets[:8] if k in data.plan_rows
+        ]
+        return evidence
 
     ready = data.conflicts and not (data.conflicts.failed or data.conflicts.cancelled)
     notice = "" if ready else "当前方案尚无完整文件冲突检查结果。"
     return page(problems, args, item, notice=notice)
+
+
+def workshop_updates(args: dict, data: AssistantData) -> ToolResult:
+    scan = data.scan or ScanResult()
+    by_key = {m.key: m for m in scan.mods if m.source == Source.WORKSHOP}
+    numbers = {row.mod.key: n for n, row in enumerate(data.lookup.entries, 1) if row.mod}
+    updates = [item for item in scan.workshop_updates if item.key in by_key]
+
+    def item(_index, update):
+        mod = by_key[update.key]
+        return {
+            "number": numbers.get(mod.key),
+            "enabled": mod.key in numbers,
+            "name": mod.name,
+            "workshop_id": mod.workshop_id,
+            "installed": datetime.fromtimestamp(update.installed_at).date().isoformat(),
+            "available": datetime.fromtimestamp(update.available_at).date().isoformat(),
+        }
+
+    return page(
+        updates, args, item,
+        notice=f"Steam 本机清单核对 {scan.workshop_checked}/{len(by_key)} 项，不含本地副本。"
+        "非实时查询；未核对不等于已是最新。更新由 Steam 完成，之后按 F5。",
+    )
 
 
 def operation_page(events, args, data, warnings=()) -> ToolResult:
@@ -354,6 +393,10 @@ def assistant_specs() -> tuple[ToolSpec, ...]:
     return (
         model_spec("plan.order", PLAN_READ, "读取当前方案的加载顺序。", pagination, plan_order),
         model_spec(
+            "workshop.updates", WORKSHOP_READ,
+            "读取最近扫描得到的 Steam 工坊更新记录；仅本机清单，不会下载。", pagination, workshop_updates,
+        ),
+        model_spec(
             "plan.rules",
             PLAN_READ,
             "读取当前方案的用户排序规则和前置规则。",
@@ -407,10 +450,16 @@ class ToolAccess:
     scope: str
     permissions: Set[str] = LOCAL_READ_PERMISSIONS
 
+    @property
+    def allowed_names(self):
+        if self.scope == "diagnostics" and self.data.prepared_report is not None:
+            return ("diagnostics_report",)
+        return SCOPE_TOOLS[self.scope]
+
     def definitions(self) -> tuple[dict, ...]:
         return tuple(
             spec.model.definition()
-            for name in SCOPE_TOOLS[self.scope]
+            for name in self.allowed_names
             if (spec := self.registry.model_tool(name)) and spec.permission in self.permissions
         )
 
@@ -429,7 +478,7 @@ class ToolAccess:
         spec = self.registry.model_tool(name)
         if spec is None:
             return self.reject("TOOL_UNKNOWN", parent)
-        if name not in SCOPE_TOOLS[self.scope]:
+        if name not in self.allowed_names:
             return self.reject("TOOL_SEND_DENIED", parent, spec=spec)
         context = (
             replace(self.data.lookup, metadata_only=True)
@@ -551,6 +600,7 @@ def request_tool_chat(
     parent: Operation | None,
     cancelled: Callable[[], bool],
     progress: Callable[[str], None],
+    receipt: Callable[[str, str], None] | None = None,
 ) -> str:
     if parent:
         access = replace(access, data=replace(access.data, request_trace=parent.trace_id))
@@ -636,6 +686,9 @@ def request_tool_chat(
             check_cancelled(cancelled)
             limit = min(MAX_TOOL_RESULT_BYTES, remaining - (len(calls) - index) * MIN_RESULT_BYTES)
             content = result_message(result, calls_used, limit, provider.api_key)
+            if receipt:
+                # Only the actual, redacted packet after pagination and byte limits.
+                receipt(label, content)
             remaining -= len(content.encode("utf-8"))
             history.append({"role": "tool", "tool_call_id": call.id, "content": content})
             status = "已查询" if result.succeeded else result.code
