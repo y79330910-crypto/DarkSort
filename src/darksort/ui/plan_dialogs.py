@@ -94,7 +94,7 @@ def transfer_matches(mods, sections, scanned: bool, *, show_all=False) -> str:
 
 
 class SortPreviewDialog(QDialog):
-    def __init__(self, preview: OrderPreview, *, rules_only=False, title=None, parent=None):
+    def __init__(self, preview: OrderPreview, *, rules_only=False, title=None, parent=None, changed_only=False):
         super().__init__(parent)
         self.setWindowTitle(title or ("规则排序预览" if rules_only else "智能排序预览"))
         self.resize(980, 530)
@@ -103,6 +103,8 @@ class SortPreviewDialog(QDialog):
         layout.setSpacing(8)
         header = QHBoxLayout()
         count = sum(row.before != row.after for row in preview.decisions)
+        if changed_only and count <= 6:
+            self.resize(980, 355)
         heading = QLabel(f"{count} 个条目建议移动" if not preview.blockers else "排序规则需要处理")
         heading.setObjectName("section")
         header.addWidget(heading, 1)
@@ -111,7 +113,8 @@ class SortPreviewDialog(QDialog):
         header.addWidget(moved)
         layout.addLayout(header)
         table = data_table(("原位 → 新位", "MOD", "分类", "排序依据"), (96, 270, 106, 0))
-        fill_table(table, decision_rows(preview))
+        moved.setChecked(bool(changed_only and count))
+        fill_table(table, decision_rows(preview, changed_only=moved.isChecked()))
         table.setVisible(not preview.blockers)
         layout.addWidget(table, 1)
         moved.toggled.connect(
@@ -121,7 +124,7 @@ class SortPreviewDialog(QDialog):
         if messages:
             notices = text_view("\n".join(messages))
             if not preview.blockers:
-                notices.setMaximumHeight(94)
+                notices.setMaximumHeight(136 if changed_only else 94)
             layout.addWidget(notices)
         buttons = QDialogButtonBox()
         if count and not preview.blockers:

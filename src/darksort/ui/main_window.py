@@ -2693,7 +2693,9 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.provider is not None:
             self.ai_provider = dialog.provider
             self.ai_warning = ""
-            self.statusBar().showMessage("AI 接入设置已保存。", 3500)
+            self.statusBar().showMessage(
+                "本次运行沿用正式版 AI 接入，未复制设置。" if dialog.session_only else "AI 接入设置已保存。", 3500,
+            )
             if self.assistant:
                 self.assistant.provider_changed(previous)
         dialog.deleteLater()
@@ -2730,7 +2732,7 @@ class MainWindow(QMainWindow):
     def rule_marks(self):
         return {"tags": self.tags.tags if self.tags else {}, "colors": self.settings.mod_colors}
 
-    def prepare_ai_sort(self, goal):
+    def prepare_ai_sort(self, goal, *, only=()):
         if len(self.resolved) < 2:
             raise AIError("计划里至少有两个 Mod 才能排序。")
         local = preview_order(self.profile, self.resolved, self.classifications, **self.rule_marks())
@@ -2739,13 +2741,22 @@ class MainWindow(QMainWindow):
         context = self.sort_context()
         payload = sort_payload(
             self.profile, self.resolved, self.classifications, local, self.ai_provider.api_key, goal=goal,
-            **self.rule_marks(),
+            only=only, conflicts=self.ordered_report, **self.rule_marks(),
         )
         return payload, len(self.resolved), context
 
-    def review_ai_sort(self, proposal, context):
-        preview = preview_ai_order(self.profile, self.resolved, self.classifications, proposal, **self.rule_marks())
-        return self.review_sort(preview, title="AI 排序预览", snapshot_reason="AI 排序前", context=context)
+    def review_ai_sort(self, proposal, context, *, preferred_file=0):
+        preview = preview_ai_order(
+            self.profile, self.resolved, self.classifications, proposal, conflicts=self.ordered_report,
+            preferred_file=preferred_file, **self.rule_marks(),
+        )
+        title = "AI 局部排序预览" if proposal.only else "AI 排序预览"
+        if preferred_file:
+            title = f"手动优先原 #{preferred_file} · 生效方预览"
+        return self.review_sort(
+            preview, title=title, snapshot_reason="调整生效方前" if preferred_file else "AI 排序前",
+            context=context, changed_only=bool(proposal.only),
+        )
 
     def sort_context(self):
         return (profile_dict(self.profile), self.scan_result, self._classification_revision, self._order_marks_revision)
@@ -2767,10 +2778,12 @@ class MainWindow(QMainWindow):
         else:
             self.error("排序预览失败", result.failure_message)
 
-    def review_sort(self, preview, *, rules_only=False, title=None, snapshot_reason="排序前", context=None):
+    def review_sort(
+        self, preview, *, rules_only=False, title=None, snapshot_reason="排序前", context=None, changed_only=False,
+    ):
         self.dock.set_sort(preview)
         self.show_dock(self.dock.sort[0])
-        dialog = SortPreviewDialog(preview, rules_only=rules_only, title=title, parent=self)
+        dialog = SortPreviewDialog(preview, rules_only=rules_only, title=title, parent=self, changed_only=changed_only)
         if dialog.exec() != QDialog.DialogCode.Accepted or preview.blockers:
             return
         if not any(row.before != row.after for row in preview.decisions):
@@ -3829,6 +3842,7 @@ class MainWindow(QMainWindow):
         if self.updates and self.updates.dialog:
             self.updates.dialog.close()
         if self.assistant:
+            self.assistant.reader.cancel()
             self.assistant.job.stop()
             self.assistant.hide()
         if self.rule_dialog is not None:

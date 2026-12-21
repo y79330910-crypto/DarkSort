@@ -181,6 +181,9 @@ def test_assistant_native_tool_rounds_use_v1_and_keep_tool_results_out_of_later_
         event["tool_version"] == 1 and event["parent_id"] == root["op_id"] for event in executed
     )
     assert window.profile.entries == entries
+    assert "[T1] plan.order" in panel.latest_evidence and "[T2] plan.rules" in panel.latest_evidence
+    assert "darksort-ref:" in panel.chat.toHtml() and "/T2" in panel.chat.toHtml()
+    assert "darksort-ref:" not in str(requests[-1])
 
     panel.editor.setPlainText("继续")
     panel.send.click()

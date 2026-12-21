@@ -4,8 +4,12 @@ from dataclasses import replace
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QHBoxLayout,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSystemTrayIcon,
@@ -21,6 +25,116 @@ from darksort.mod_text_batch import (
     split_mod_text_tasks,
 )
 from darksort.ui.ai_dialogs import AIRequest, plain_label
+
+
+class BatchScopeDialog(QDialog):
+    """Explicitly choose which missing fields can go to the configured service."""
+    def __init__(self, owner):
+        super().__init__(owner, windowTitle="按范围补齐别名与翻译")
+        self.resize(748, 505)
+        self.owner = owner
+        self.provider = owner.ai_provider
+        self.context = owner.sort_context()
+        self.tasks = []
+        self.batches = []
+        plan = [row.mod for row in owner.resolved if row.mod]
+        chosen = [owner.resolved[n].mod for n in owner.selected_profile_indices() if owner.resolved[n].mod]
+        library = [owner.mods_by_key[key] for key in owner.selected_library_keys() if key in owner.mods_by_key]
+        self.groups = {"plan": plan, "selected": chosen, "library": library, "all": owner.mods}
+        layout = QVBoxLayout(self)
+        layout.addWidget(plain_label("只补缺少的内容", "section"))
+        self.destination = plain_label()
+        layout.addWidget(self.destination)
+        row = QHBoxLayout()
+        self.scope = QComboBox(self)
+        self.scope.setAccessibleName("需要翻译的 Mod")
+        for key, label in (("plan", "当前计划"), ("selected", "计划中选中"), ("library", "可用列表选中"), ("all", "全库")):
+            self.scope.addItem(f"{label} · {len(self.groups[key])} 项", key)
+        if owner._detail_target and owner._detail_target.side == "library" and library:
+            self.scope.setCurrentIndex(self.scope.findData("library"))
+        elif chosen:
+            self.scope.setCurrentIndex(self.scope.findData("selected"))
+        self.fields = QComboBox(self)
+        self.fields.setAccessibleName("待补齐的字段")
+        self.fields.addItem("别名和简介", "both")
+        self.fields.addItem("只补别名", "alias")
+        self.fields.addItem("只翻简介", "translation")
+        row.addWidget(self.scope, 1)
+        row.addWidget(self.fields, 1)
+        layout.addLayout(row)
+        self.summary = plain_label()
+        layout.addWidget(self.summary)
+        self.page = QComboBox(self)
+        self.page.setAccessibleName("查看发送批次")
+        layout.addWidget(self.page)
+        self.content = QPlainTextEdit(self)
+        self.content.setReadOnly(True)
+        layout.addWidget(self.content, 1)
+        layout.addWidget(plain_label(
+            "预览的是每批用户正文。只补别名时最多摘录 300 字简介，翻译时最多 7000 字。"
+            "不发送个人备注；逐批自动保存，不覆盖已有内容。失败、缺字段或限流时可能拆批重试。"
+        ))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.run = buttons.addButton("确认并开始", QDialogButtonBox.ButtonRole.ActionRole)
+        self.run.setObjectName("primary")
+        self.run.clicked.connect(self.confirm)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.page.currentIndexChanged.connect(self.show_page)
+        self.scope.currentIndexChanged.connect(self.rebuild)
+        self.fields.currentIndexChanged.connect(self.rebuild)
+        self.rebuild()
+
+    def rebuild(self):
+        settings = self.owner.settings
+        self.provider = self.owner.ai_provider
+        provider = self.provider
+        self.destination.setText(
+            f"发送给 {provider.destination} · {provider.model}" if provider.configured else "尚未接入 AI，可先核对范围。"
+        )
+        field = self.fields.currentData()
+        self.tasks = collect_mod_text_tasks(
+            self.groups[self.scope.currentData()], settings.mod_aliases, settings.mod_translations,
+            include=("alias", "translation") if field == "both" else (field,),
+        )
+        self.batches = list(split_mod_text_tasks(self.tasks))
+        aliases = sum("alias" in task.fields for task in self.tasks)
+        translated = sum("translation" in task.fields for task in self.tasks)
+        self.summary.setText(
+            f"需补齐 {len(self.tasks)} 个 Mod · 别名 {aliases} 项 · 简介 {translated} 项 · 预计 {len(self.batches)} 批"
+        )
+        self.page.clear()
+        for i, batch in enumerate(self.batches, 1):
+            self.page.addItem(f"发送预览 · 第 {i} 批 / 共 {len(self.batches)} 批 · {len(batch)} 项")
+        self.page.setVisible(bool(self.tasks))
+        self.show_page()
+        self.run.setEnabled(bool(self.tasks))
+        self.run.setText("确认并开始" if provider.configured else "先配置接入…")
+
+    def show_page(self):
+        page = self.page.currentIndex()
+        if 0 <= page < len(self.batches):
+            self.content.setPlainText(mod_text_payload(self.batches[page], self.provider.api_key))
+        elif not self.groups[self.scope.currentData()]:
+            self.content.setPlainText("这个范围还没有可用的 Mod。可以从主窗口多选，或切换范围。")
+        else:
+            self.content.setPlainText("这个范围没有需要补齐的内容。已有别名和译文会保留，无作者简介时跳过翻译。")
+
+    def confirm(self):
+        if not self.provider.configured:
+            self.owner.configure_ai()
+            self.rebuild()
+            return
+        if not self.owner.sort_context_matches(self.context):
+            self.summary.setText("方案或扫描结果发生变化，请重新选择范围。")
+            self.run.setEnabled(False)
+            return
+        if self.provider != self.owner.ai_provider:
+            self.rebuild()
+            return
+        if self.tasks:
+            self.accept()
 
 
 class ModTextBatchPanel(QFrame):
@@ -74,6 +188,15 @@ class ModTextBatchPanel(QFrame):
         self.notification_timer.timeout.connect(self.tray.hide)
         self.hide()
 
+    def choose(self):
+        if self.running:
+            self.show()
+            return
+        selection = BatchScopeDialog(self.owner)
+        if selection.exec() == QDialog.DialogCode.Accepted and not self.running:
+            self.start_tasks(selection.tasks)
+        selection.deleteLater()
+
     def start(self):
         if self.running:
             self.show()
@@ -86,8 +209,15 @@ class ModTextBatchPanel(QFrame):
         if not tasks:
             self.owner.statusBar().showMessage("已扫描的 Mod 都有别名和可生成的译文。", 5500)
             return
+        previous = self.owner.ai_provider
         if not self.owner.ai_ready():
             return
+        if previous != self.owner.ai_provider:
+            self.owner.statusBar().showMessage("接入已变化，尚未发送。请核对范围后再开始批量生成。", 7000)
+            return
+        self.start_tasks(tasks)
+
+    def start_tasks(self, tasks):
         self.provider = self.owner.ai_provider
         self.queue = deque(split_mod_text_tasks(tasks))
         self.current = ()
@@ -149,7 +279,10 @@ class ModTextBatchPanel(QFrame):
                 self.current = tuple(ready)
                 self.title.setText("AI 批量翻译")
                 self.update_count()
-                self.job.start(self.provider, MOD_TEXT_BATCH_PROMPT, mod_text_payload(self.current, self.provider.api_key))
+                self.job.start(
+                    self.provider, MOD_TEXT_BATCH_PROMPT, mod_text_payload(self.current, self.provider.api_key),
+                    purpose="translation",
+                )
                 return
         if self.incomplete:
             self.finish("已结束", "模型未返回部分条目的完整内容，再次运行会补齐剩余字段。")

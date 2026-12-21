@@ -385,7 +385,8 @@ def create_menus(window):
     assistant.addAction("AI 排序…", window.ai_sort_profile)
     assistant.addAction("AI 整理日志…", window.organize_logs)
     assistant.addSeparator()
-    window.batch_text_action = assistant.addAction("批量生成别名与翻译", lambda: window.mod_text_batch.start())
+    window.scoped_text_action = assistant.addAction("按范围补齐别名与翻译…", lambda: window.mod_text_batch.choose())
+    window.batch_text_action = assistant.addAction("批量生成别名与翻译（全库直接开始）", lambda: window.mod_text_batch.start())
     window.batch_text_progress_action = assistant.addAction("查看批量翻译进度", lambda: window.mod_text_batch.show())
     window.batch_text_progress_action.setEnabled(False)
 

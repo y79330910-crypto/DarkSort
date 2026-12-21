@@ -21,7 +21,7 @@ from darksort.log_diagnosis import (
     render_preview,
     write_diagnostics,
 )
-from darksort.log_files import MAX_LOG_FILE_BYTES
+from darksort.log_files import MAX_LOG_FILE_BYTES, recent_game_log
 from darksort.search import ModLocation
 from darksort.ui.plan_dialogs import text_view
 from darksort.ui.worker import LatestRead
@@ -47,6 +47,8 @@ class LogDiagnosisDialog(QDialog):
         super().__init__(owner, windowTitle="日志诊断")
         self.owner = owner
         self.profile_id = ""
+        self.report = None
+        self.plan_context = None
         self.reader = LatestRead(self)
         self.reader.completed.connect(self.display_result)
         self.reader.failed.connect(self.read_failed)
@@ -99,6 +101,9 @@ class LogDiagnosisDialog(QDialog):
         self.copy_button.clicked.connect(self.copy_report)
         self.export_button = buttons.addButton("导出报告…", QDialogButtonBox.ButtonRole.ActionRole)
         self.export_button.clicked.connect(self.export_report)
+        self.ask_button = buttons.addButton("问 AI…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.ask_button.setToolTip("先在助手中核对脱敏证据，点击发送后才会提交")
+        self.ask_button.clicked.connect(self.ask_assistant)
         layout.addWidget(buttons)
         self.read_application_log()
 
@@ -106,19 +111,11 @@ class LogDiagnosisDialog(QDialog):
         self.generate()
 
     def read_recent(self):
-        candidates = []
-        for directory in self.owner.game_locations():
-            for name in ("app.log", "app.log.bak"):
-                path = directory / name
-                try:
-                    if path.is_file() and not path.is_symlink() and (info := path.stat()).st_size:
-                        candidates.append((info.st_mtime_ns, name == "app.log", path))
-                except OSError:
-                    continue
-        if not candidates:
+        path = recent_game_log(self.owner.game_locations())
+        if not path:
             self.read_failed("未找到可读的游戏日志。请先扫描游戏目录，或点「打开日志…」选择 app.log。")
             return
-        self.generate(max(candidates)[2], background=True)
+        self.generate(path, background=True)
 
     def open_log(self):
         file, _ = QFileDialog.getOpenFileName(self, "选择日志", "", "日志和文本 (*.log *.txt);;所有文件 (*)")
@@ -129,10 +126,12 @@ class LogDiagnosisDialog(QDialog):
     def paste_log(self):
         text, accepted = QInputDialog.getMultiLineText(self, "粘贴日志", "粘贴要在本机诊断的日志")
         if accepted:
-            self.generate(TextLog("粘贴的日志", text))
+            self.generate(TextLog("粘贴的日志", text, extended=True), background=True)
 
     def reset_output(self):
         self.reader.cancel()
+        self.report = None
+        self.ask_button.setEnabled(False)
         self.preview.clear()
         self.preview.setExtraSelections([])
         self.groups.clear()
@@ -147,6 +146,7 @@ class LogDiagnosisDialog(QDialog):
 
     def generate(self, external=None, *, background=False):
         self.reset_output()
+        self.plan_context = self.owner.sort_context()
         profile_id = self.owner.profile.id
         scan_result = self.owner.scan_result
         operations = self.owner.operations
@@ -188,6 +188,8 @@ class LogDiagnosisDialog(QDialog):
             self.read_failed("扫描或方案已变化，请重新生成诊断。")
             return
         self.preview.setPlainText(rendered)
+        self.report = report
+        self.ask_button.setEnabled(bool(starts))
         self.profile_id = profile_id
         self.scan_result = scan_result
         self.related.clear()
@@ -213,6 +215,7 @@ class LogDiagnosisDialog(QDialog):
     def jump_to_group(self, index):
         if index < 0:
             return
+        self.ask_button.setText("问 AI · 本组…" if index else "问 AI · 摘要…")
         block, identity = self.groups.itemData(index)
         cursor = QTextCursor(self.preview.document().findBlockByNumber(block))
         self.preview.setTextCursor(cursor)
@@ -230,6 +233,18 @@ class LogDiagnosisDialog(QDialog):
             self.preview.verticalScrollBar().setValue(0)
             if self.related.count():
                 self.related.setCurrentIndex(0)
+
+    def ask_assistant(self):
+        if not self.report or not self.owner.sort_context_matches(self.plan_context):
+            self.status.setText("当前方案已变化，请重新生成诊断。")
+            return
+        assistant = self.owner.assistant
+        if assistant and assistant.is_busy():
+            self.status.setText("助手正在处理请求，请稍后再附上。")
+            return
+        report, group = self.report, self.groups.currentIndex()
+        self.accept()
+        self.owner.open_ai_assistant().attach_diagnosis(report, group)
 
     def jump_to_mod(self):
         identity = self.related.currentData()
