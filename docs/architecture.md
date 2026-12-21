@@ -37,9 +37,12 @@
 
 ## AI 接入与模型结果
 
-`ai_client.py` 使用 Chat Completions 文本接口。接入参数单独保存。可选密钥由 Windows DPAPI 按用户和接口地址保护。`ui/ai_dialogs.py` 在后台发送显式请求，预览日志摘录和 Mod 数据，并在 Qt 主线程展示结果。[OpenAI Docs](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [Microsoft DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
-
-`ai_tasks.py` 提供两套内置提示词、日志脱敏以及排序建议校验。发送模型的是当前方案的临时编号和选定元数据。模型返回的顺序为拓扑排序提供优先偏好，用户规则、联锁、皮肤关系和预留位置仍由本地算法处理。结果通过现有预览进入方案草稿。
+- 本机核对：`assistant_brief.py` 使用已解析的条目、问题、覆盖和 Steam 本地清单。仅从扫描识别的英雄文件路径读取声明，最多 12 份，使用 `mod_files.py` 的有界读取。简介提示由 `author_clues.py` 提取原文位置，和已核实的作者配套分开，不能生成规则。别名只在用户发起的本机搜索中参与匹配。
+- 对话：`ui/ai_dialogs.py` 负责交互与请求状态，`ui/assistant_local.py` 负责本机日志读取、证据定位与文本渲染。仅应用生成的链接可定位。请求按创建时的方案、扫描、分类、排序标记、文件检查版本与接入参数校验；过期结果不能进入对话或应用预览。对话历史只驻留本次进程。
+- 传输：`ai_client.py` 使用 Chat Completions 文本或 SSE；限制行长和总量、忽略推理字段，拒绝中断或截断的结果。DeepSeek 官方域名单独启用思考选项与结构化输出。Windows 可选 DPAPI 按用户和接口保护密钥。隔离试用版不会自动读取正式接入，点击沿用时才加载到本次进程。[Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [DeepSeek](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) · [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+- 工具：`assistant_tools.py` 双重校验本地权限与当轮发送范围。工坊差异使用独立权限。已选诊断组的工具只返回该组。工具回执取自脱敏、分页与限长后的 JSON，不加入聊天历史。
+- 排序：`ai_tasks.py` 只接受输入编号的一次完整排列。局部先还原为全长顺序，再经本机拓扑排序；若任何未选项改变位置则阻止应用。文件优先预览使用最终位置重算覆盖。手动选定来源与模型排序是两条不同入口，模型返回的 JSON 不能改动自动配套偏好。
+- 批量翻译：范围和字段筛选在分批前完成。预览使用与发送相同的正文序列化函数。实际写入时再次比对已有内容和运行中手工编辑的字段。
 
 ## 按档位处理存档
 
