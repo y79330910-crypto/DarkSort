@@ -14,18 +14,20 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from darksort.redaction import redact_diagnostic_text
 from darksort.storage import atomic_json, read_json
 
 DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 MAX_REQUEST_BYTES = 160_000
 MAX_RESPONSE_BYTES = 1_048_576
-RequestPurpose = Literal["probe", "chat", "log", "sort"]
-REQUEST_TIMEOUTS = {"probe": 20, "chat": 90, "log": 120, "sort": 180}
+RequestPurpose = Literal["probe", "chat", "log", "sort", "translation"]
+REQUEST_TIMEOUTS = {"probe": 20, "chat": 90, "log": 120, "sort": 180, "translation": 120}
 logger = logging.getLogger(__name__)
 
 
@@ -194,13 +196,85 @@ def request_text(
 def request_chat(
     provider: AIProvider, prompt: str, messages: tuple[tuple[str, str], ...], *,
     timeout: float | None = None, purpose: RequestPurpose = "chat",
+    cancelled: Callable[[], bool] | None = None, partial: Callable[[str], None] | None = None,
+    thinking: bool | None = None,
 ) -> str:
     choice = request_choice(
         provider, [{"role": "system", "content": prompt},
                    *({"role": role, "content": text} for role, text in messages)],
-        timeout=timeout, purpose=purpose,
+        timeout=timeout, purpose=purpose, cancelled=cancelled, partial=partial, thinking=thinking,
     )
     return reply_text(choice, purpose)
+
+
+def read_chat_stream(response, partial, cancelled, secret: str):
+    """Read a bounded Chat Completions SSE response. Ignore reasoning and metadata.
+
+    Only a completed answer is returned to chat history. Preview full lines or
+    sentences, not unfinished bearer tokens or a fragment of a local file path.
+    """
+    used, parts, events, finished, last, text = 0, [], [], "", 0.0, ""
+    last_preview = ""
+    while True:
+        check_cancelled(cancelled)
+        line = response.readline(min(MAX_RESPONSE_BYTES - used + 1, 65_537))
+        if not line and not events:
+            break
+        used += len(line)
+        if used > MAX_RESPONSE_BYTES or len(line) > 65_536:
+            raise AIError("AI 流式回复过长。请缩短输入或关闭流式回复。")
+        raw = line.rstrip(b"\r\n")
+        if raw:
+            if raw.startswith(b"data:"):
+                events.append(raw[5:].lstrip(b" "))
+            continue
+        if not events:
+            continue
+        packet = b"\n".join(events)
+        events.clear()
+        if packet.strip() == b"[DONE]":
+            finished = finished or "stop"
+            break
+        try:
+            event = json.loads(packet)
+            choices = event["choices"]
+            if not isinstance(choices, list):
+                raise TypeError
+            if not choices:  # usage-only trailer
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            reason = choice.get("finish_reason")
+            if piece is not None and not isinstance(piece, str):
+                raise TypeError
+            if reason is not None and not isinstance(reason, str):
+                raise TypeError
+        except (KeyError, AttributeError, ValueError, TypeError, RecursionError):
+            raise AIError("无法读取流式回复，请关闭「流式回复」后再试。") from None
+        if reason:
+            finished = reason
+        if not piece:
+            continue
+        parts.append(piece.encode("utf-8", errors="replace").decode("utf-8"))
+        now = monotonic()
+        if now - last < .15 or not any(c in piece for c in "。！？；\n"):
+            continue
+        text += "".join(parts)
+        parts.clear()
+        last = now
+        boundary = max(text.rfind(c) for c in "。！？；\n") + 1
+        preview = redact_diagnostic_text(text[:boundary], secret)
+        if preview and preview != last_preview:
+            check_cancelled(cancelled)
+            partial(preview)
+            last_preview = preview
+    check_cancelled(cancelled)
+    if not finished:
+        raise AIError("流式连接提前中断，未收到完整回答。可以重试，或关闭「流式回复」。")
+    if finished not in ("stop", "length"):
+        raise AIError("服务未能完成本轮文字回复，请检查接口或换个问法。")
+    return {"message": {"content": text + "".join(parts)}, "finish_reason": finished}
 
 
 def request_choice(
@@ -208,24 +282,31 @@ def request_choice(
     timeout: float | None = None, purpose: RequestPurpose = "chat",
     tools: tuple[dict, ...] = (), tool_choice: Literal["auto", "none"] = "auto",
     cancelled: Callable[[], bool] | None = None,
+    partial: Callable[[str], None] | None = None, thinking: bool | None = None,
 ) -> dict:
     timeout = REQUEST_TIMEOUTS[purpose] if timeout is None else timeout
     options = {"model": provider.model, "messages": messages}
     if tools:
         options.update(tools=tools, tool_choice=tool_choice)
+    streaming = partial is not None and not tools and purpose in ("chat", "log")
+    if streaming:
+        options["stream"] = True
     if provider.is_deepseek:
         if not provider.api_key:
             raise AIError("本次运行未加载 DeepSeek 的 API Key，请在「接入设置」重新填写。")
-        if tools or purpose in ("probe", "sort"):
+        if tools or purpose in ("probe", "sort", "translation"):
             options["thinking"] = {"type": "disabled"}
-        if purpose in ("probe", "sort"):
+        elif thinking is not None:
+            options["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        if purpose in ("probe", "sort", "translation"):
             options["max_tokens"] = 32 if purpose == "probe" else 8192
-        if purpose == "sort":
+        if purpose in ("sort", "translation"):
             options["response_format"] = {"type": "json_object"}
     body = json.dumps(options, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(body) > MAX_REQUEST_BYTES:
         raise AIError("本次内容超过 AI 请求大小上限，请缩短输入。")
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    accept = "text/event-stream, application/json" if streaming else "application/json"
+    headers = {"Accept": accept, "Content-Type": "application/json"}
     if provider.api_key:
         headers["Authorization"] = "Bearer " + provider.api_key
     request = Request(provider.endpoint, data=body, method="POST", headers=headers)
@@ -233,9 +314,17 @@ def request_choice(
     if is_loopback(urlsplit(provider.endpoint).hostname):
         handlers.append(ProxyHandler({}))
     check_cancelled(cancelled)
+    choice = None
     try:
         with build_opener(*handlers).open(request, timeout=timeout) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            content_type = getattr(response, "headers", {}).get("Content-Type", "").lower()
+            if streaming and "text/event-stream" in content_type:
+                choice = read_chat_stream(response, partial, cancelled, provider.api_key)
+            else:
+                # Some compatible services ignore stream=true and still return normal JSON.
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except AIError:
+        raise
     except HTTPError as exc:
         try:
             rejected_tools = bool(tools) and tools_unsupported(exc)
@@ -268,6 +357,8 @@ def request_choice(
                 delay = int(header) if header else 4
                 if delay <= 30:
                     retry = delay
+        if streaming and exc.code in (400, 422):
+            help_text += "若接口不支持流式输出，请取消「流式回复」。"
         raise AIError(f"AI 服务返回 HTTP {exc.code}。{help_text}", retry_after=retry) from None
     except (OSError, HTTPException, ValueError) as exc:
         check_cancelled(cancelled)
@@ -275,14 +366,15 @@ def request_choice(
         logger.warning("AI %s transport failure (%s)", purpose, type(reason).__name__)
         raise AIError(transport_message(reason, timeout)) from None
     check_cancelled(cancelled)
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise AIError("AI 返回内容过长。")
-    try:
-        choice = json.loads(raw)["choices"][0]
-        if not isinstance(choice, dict) or not isinstance(choice["message"], dict):
-            raise ValueError
-    except (IndexError, KeyError, TypeError, ValueError, RecursionError):
-        raise AIError("服务返回的响应不符合 Chat Completions 文本格式。") from None
+    if choice is None:
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise AIError("AI 返回内容过长。")
+        try:
+            choice = json.loads(raw)["choices"][0]
+            if not isinstance(choice, dict) or not isinstance(choice["message"], dict):
+                raise ValueError
+        except (IndexError, KeyError, TypeError, ValueError, RecursionError):
+            raise AIError("服务返回的响应不符合 Chat Completions 文本格式。") from None
     if choice.get("finish_reason") == "length":
         raise AIError("模型的回答被截断。请换用支持更长输出的模型或缩短输入。", truncated=True)
     return choice
@@ -309,7 +401,7 @@ def reply_text(choice: dict, purpose: RequestPurpose) -> str:
         if purpose == "sort":
             raise AIError("模型返回了空的排序结果，可以重试或使用本地智能排序。")
         raise AIError("模型没有返回可用文本，请检查模型配置。")
-    return content.strip()
+    return content.strip().encode("utf-8", errors="replace").decode("utf-8")
 
 
 def transport_message(reason, timeout):

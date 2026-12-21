@@ -12,7 +12,7 @@ SECRET_ASSIGNMENT = re.compile(
 )
 KNOWN_SECRET = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){2})")
 LOCAL_PATH = re.compile(
-    r"""(?i)(?<!\w)(?:[A-Z]:[\\/]|\\\\|/(?:home|users|mnt|tmp|var|opt)/|<(?:用户目录|数据目录)>[\\/])[^\r\n"'<>|;,]*"""
+    r"""(?i)(?<![a-z0-9_])(?:[A-Z]:[\\/]|\\\\|/(?:home|users|mnt|tmp|var|opt)/|<(?:用户目录|数据目录)>[\\/])[^\r\n"'<>|;,]*"""
 )
 URL_CREDENTIAL = re.compile(r"(?i)(https?://)[^/\s@]+@")
 
