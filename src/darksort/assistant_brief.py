@@ -7,14 +7,12 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from darksort.author_clues import author_clues
 from darksort.companions import active_pairs
-from darksort.conflicts import ConflictReport, FileStatus, Provider
+from darksort.conflicts import ConflictReport, FileStatus
 from darksort.diagnostics import PlanProblem
-from darksort.mod_files import read_mod_text
 from darksort.models import ResolvedEntry, ScanResult, Source
 from darksort.plan_query import (
     FOLLOW_UP,
@@ -28,6 +26,7 @@ from darksort.plan_query import (
 )
 from darksort.redaction import redact_diagnostic_text
 from darksort.search import search_text
+from darksort.skill_evidence import read_declarations, skill_differences
 
 if TYPE_CHECKING:
     from darksort.log_diagnosis import DiagnosticReport
@@ -48,7 +47,6 @@ COMPARE = re.compile(
     r"反击|前置|配套|依赖|排在|顺序.{0,4}(?:对|对调|正确|反了)|谁先|放[在到]?[前上]|"
     r"兼容|打架|对调|一起用|conflict|depends|overrid|放哪|怎么排|顺序怎么|排哪里"
 )
-DECLARATION = re.compile(r"^[ \t]*(combat_skill|riposte_skill)[ \t]*:", re.MULTILINE)
 HERO_PATH = re.compile(r"^heroes/([^/]+)/[^/]+\.(?:art|info)\.darkest$", re.I)
 
 
@@ -223,16 +221,6 @@ def _numbers(data, query, selected, previous):
     return ()
 
 
-def declarations(provider: Provider):
-    # Specific relative paths are from a real conflict scan only, never a question or a model.
-    try:
-        text, clipped = read_mod_text(Path(provider.mod.path), provider.relative)
-    except (OSError, ValueError):
-        return None
-    counts = Counter(DECLARATION.findall(text))
-    return {"combat_skill": counts["combat_skill"], "riposte_skill": counts["riposte_skill"], "clipped": clipped}
-
-
 def _compare(data, hits, *, include_paths=True):
     lines, summary, reads = [], [], 0
     choices = {}
@@ -243,6 +231,7 @@ def _compare(data, hits, *, include_paths=True):
         hero_name = HERO_NAMES.get(hero, hero)
         summary.append(f"{data.clean(hero_name)} · {label}预计用 #{hit.winner.rank:02d} 的文件。")
         lines.append(f"\n{label} · {data.clean(hit.path, 210)}" if include_paths else f"\n{label}文件")
+        definitions = {}
         for provider in hit.providers[:10]:
             if provider.listed is False:
                 lines.append(f"  #{provider.rank:02d} 未列入清单，不计入优先方")
@@ -253,27 +242,37 @@ def _compare(data, hits, *, include_paths=True):
                 choices[provider.rank] = None
             if reads >= MAX_DETAIL_READS:
                 declaration = "达到本轮读取上限"
-            elif counts := declarations(provider):
-                part = "只读前段 · " if counts["clipped"] else ""
-                declaration = f"{part}技能声明 {counts['combat_skill']}，反击声明 {counts['riposte_skill']}"
-                if active and not counts["clipped"]:
-                    winners.setdefault(hero, {})[label] = (provider.rank, counts["riposte_skill"])
+            elif stats := read_declarations(provider):
+                declaration = stats.label(data.secret)
+                definitions[provider.rank] = stats
+                if active and not stats.clipped:
+                    winners.setdefault(hero, {})[label] = (provider.rank, stats)
             else:
                 declaration = "定义文件无法读取，请重新检查"
             reads += 1
             lines.append(f"  {data.label(provider.rank)} · {state} · {declaration}")
         if len(hit.providers) > 10:
             lines.append("  仅列前 10 个来源。")
+        if label == "数值" and (preferred := definitions.pop(hit.winner.rank, None)):
+            for n, other in list(definitions.items())[:3]:
+                notes = skill_differences(preferred, other, hit.winner.rank, n, data.secret)
+                if notes:
+                    lines.extend(["", *notes])
     if len(hits) > 8:
         lines.append("仅展示前 8 份冲突文件。")
     for hero, parts in winners.items():
         if "外观" not in parts or "数值" not in parts:
             continue
         (look, art), (stats, info) = parts["外观"], parts["数值"]
-        if bool(art) != bool(info):
+        if bool(art.riposte) != bool(info.riposte):
             summary.append(
-                f"反击声明不一致：外观 #{look:02d} 有 {art} 条，数值 #{stats:02d} 有 {info} 条。"
+                f"反击声明不一致：外观 #{look:02d} 有 {art.riposte} 条，数值 #{stats:02d} 有 {info.riposte} 条。"
                 "不能据此确认反击能正常播放。先在副本中核对对应动作与数值。"
+            )
+        elif not (art.unidentified or info.unidentified) and set(art.counters) != set(info.counters):
+            summary.append(
+                f"反击 ID 不同：外观 #{look:02d} 和数值 #{stats:02d} 的声明对不上。"
+                "需要在测试方案确认对应动作，不能只看声明条数。"
             )
     lines.append("统计 combat_skill 和 riposte_skill 声明行，不等于可用技能数。文件优先级不是游戏内实测。")
     return summary + lines, tuple(sorted(choices))

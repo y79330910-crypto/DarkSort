@@ -125,7 +125,7 @@ def message_html(role, text, theme, message_index, links, references=()):
         if role == "local":
             content = re.sub(
                 r"(?m)^(英雄文件对比|优先排查 · |符合预期 · |需处理 · |反击声明不一致：|EON 资源排查线索 · |"
-                r"外观 · |数值 · |警告 · |ERROR · |FATAL · |作者位置提示 · |Steam 本机清单|全方案 · )",
+                r"外观 · |数值 · |数值对照 · |反击 ID 不同：|警告 · |ERROR · |FATAL · |作者位置提示 · |Steam 本机清单|全方案 · )",
                 rf'<b style="color:{theme.accent}">\1</b>', content,
             )
     content = content.replace("\n", "<br>")

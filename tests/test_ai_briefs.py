@@ -85,6 +85,47 @@ def test_hero_compare_uses_actual_manifest_and_declared_counts(case, question):
     assert priority_choices(case.conflicts, brief.comparison)[3] == ((1, 2, 3), "外观、数值")
 
 
+def test_hero_compare_counts_ids_not_levels_and_skips_ambiguous_values(case):
+    _, first, second = case.conflicts.conflicts[1].providers
+    first.path.write_text(
+        'combat_skill: .id "unique" .level 0 .dmg -80% // .dmg -65%\n'
+        'combat_skill: .id varied .level 0 .atk 999\n'
+        'riposte_skill: .id "test_a"\n',
+        encoding="utf-8",
+    )
+    second.path.write_text(
+        'combat_skill: .id unique .level 0 .dmg -75%\n'
+        'combat_skill: .id varied .level 0 .atk 998\n'
+        'combat_skill: .id varied .level 0 .atk 997\n'
+        'riposte_skill: .id "test_b"\n',
+        encoding="utf-8",
+    )
+    answer = plan_brief(case, "#1 #2 #3 谁覆盖谁").text
+    assert "两份的 2 个战斗技能 ID 相同" in answer and "varied 1→2" in answer
+    assert ".dmg -80%→-75%" in answer and ".atk" not in answer
+    assert "test_a（第 3 行）" in answer and "test_b（第 4 行）" in answer
+
+
+def test_hero_compare_warns_when_counts_match_but_riposte_ids_differ(case):
+    case.conflicts.conflicts[0].winner.path.write_text(
+        'riposte_skill: .id "OtherAnimation"\n', encoding="utf-8",
+    )
+    answer = plan_brief(case, "赏金猎人能反击吗？").text
+    assert "反击 ID 不同" in answer and "OtherAnimation" in answer and "an_action" in answer
+    assert "反击声明不一致" not in answer
+
+
+def test_hero_compare_does_not_infer_from_partial_files_or_ambiguous_ids(case):
+    first = case.conflicts.conflicts[1].winner.path
+    first.write_text('combat_skill: .id one .id two\nriposte_skill: .id "not an id"\n', encoding="utf-8")
+    answer = plan_brief(case, "#1 #2 #3 谁覆盖谁").text
+    assert "有 ID 未识别" in answer and "数值对照" not in answer and "not an id" not in answer
+    first.write_text('combat_skill: .id one\n' + 'x' * 70000 + '\nriposte_skill: .id hidden\n', encoding="utf-8")
+    answer = plan_brief(case, "#1 #2 #3 谁覆盖谁").text
+    assert "只读前段" in answer and "数值对照" not in answer and "hidden" not in answer
+    assert "反击声明不一致" not in answer
+
+
 def test_hero_compare_avoids_false_certainty_for_missing_files_or_stale_priority(case):
     file = case.conflicts.conflicts[0].winner.path
     file.unlink()
@@ -173,6 +214,8 @@ def test_partial_json_exposes_only_selected_rows_and_validates_original_ids(tmp_
     assert [row["id"] for row in parsed["mods"]] == [1, 3]
     assert parsed["hero_overrides"][1]["participants"] == [2, 3]
     assert set(parsed["hero_overrides"][1]["declarations"]) == {"3"}
+    assert parsed["hero_overrides"][1]["declarations"]["3"]["unique_combat_ids"] == 1
+    assert parsed["hero_overrides"][1]["declarations"]["3"]["riposte_ids"] == ["an_action"]
     assert parsed["hero_overrides"][0]["declarations"]["1"]["riposte_skill"] == 0
     assert "补丁B" not in payload and "UNSHARED" not in payload
     parsed_order = parse_ai_order('{"order":[3,1]}', 3, only=only)
